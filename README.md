@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://newnoa.com">
+  <a href="https://newnoa.ai">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./assets/newnoa-logo-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="./assets/newnoa-logo-light.svg">
@@ -35,14 +35,14 @@
 </p>
 <p align="center">让闲置的 Android 手机跑小模型，给工作电脑腾出内存。工单分流、语音转文字，都可以交给手机。</p>
 
-<h3 align="center">🌐 官方网站：<a href="https://newnoa.com">newnoa.com</a></h3>
+<h3 align="center">🌐 官方网站：<a href="https://newnoa.ai">newnoa.ai</a></h3>
 
 <p align="center">
   <strong>简体中文</strong> | <a href="./README_en.md">English</a>
 </p>
 
 <p align="center">
-  <a href="#introduction">介绍</a> · <a href="#remote-vibe-coding">Vibe Coding</a> · <a href="#screenshots">预览</a> · <a href="#scenarios">场景</a> · <a href="#capabilities">功能</a> · <a href="#getting-started">快速使用</a> · <a href="#usage-notes">说明</a> · <a href="#open-source">开源</a> · <a href="#roadmap">规划</a> · <a href="#contact">联系</a> · <a href="#acknowledgments">致谢</a>
+  <a href="#introduction">介绍</a> · <a href="#remote-vibe-coding">Vibe Coding</a> · <a href="#screenshots">预览</a> · <a href="#scenarios">场景</a> · <a href="#capabilities">功能</a> · <a href="#getting-started">快速使用</a> · <a href="#usage-notes">说明</a> · <a href="#open-source">开源</a> · <a href="#contact">联系</a> · <a href="#acknowledgments">致谢</a>
 </p>
 
 ---
@@ -139,6 +139,7 @@ NewNoa 支持多个设备同时参与同一会话、新消息立即补充到当�
 | 手边是笔记本，开发环境在另一台工作站 | 从笔记本连接目标电脑上的受支持智能体，在已有环境里推进任务 |
 | 同时有多台电脑可用 | 按项目选择目标电脑与会话，让任务在各自的电脑上推进 |
 | 长对话或编程时想节省 Token | 在客户端「代理设置」开启压缩，精简冗余上下文，减少 Token 消耗 |
+| 想让长对话或编程任务在主线路出问题时继续 | 配好备用模型后，NewNoa 代理会在主线路并发已满或不可用时按顺序尝试备用模型，智能体继续使用原来的 API 密钥和模型名 |
 
 <a id="capabilities"></a>
 
@@ -211,7 +212,7 @@ NewNoa 结合 FRP 中继与基于 EasyTier 的 STUN / NAT 穿透能力，通过 
 
 国际版按访问 IP 的地理位置限制中国大陆来源登录，选择国际版不会绕过服务端限制。该地区限制仅针对登录，不限制注册；是否开放注册由独立的平台注册设置决定。
 
-也可直接访问 [官网工作台](https://www.newnoa.com/login)，使用同样的版本选择、默认值和账号。官网无需安装客户端；发布模型、本地代理等本机能力仍使用桌面客户端。
+也可直接访问 [官网工作台](https://newnoa.ai/login)，使用同样的版本选择、默认值和账号。官网无需安装客户端；发布模型、本地代理等本机能力仍使用桌面客户端。
 
 [前往 Releases 下载统一客户端](https://github.com/newnoa/newnoa-maas/releases)
 
@@ -236,7 +237,7 @@ docker run -d \
 
 > 以 Releases 中实际发布的平台、架构和安装包为准；示例镜像及其版本以实际发布为准。Docker 服务模式使用部署固定的 API 环境，不通过登录页选择更改容器控制环境。
 
-没有自己的模型，也可以从平台提供的公益模型开始。访问 [newnoa.com](https://newnoa.com) 了解更多。
+没有自己的模型，也可以从平台提供的公益模型开始。访问 [newnoa.ai](https://newnoa.ai) 了解更多。
 
 <a id="usage-notes"></a>
 
@@ -259,16 +260,6 @@ NewNoa 已开源 **Go Core** 与 **Go Server**，希望与社区一起完善模�
 本仓库采用 [GNU Affero General Public License v3.0（AGPL-3.0-only）](./LICENSE) 授权。第三方组件仍遵循各自的许可证。
 
 具体使用与再分发条件以各组件仓库中的许可证和第三方声明为准。
-
-<a id="roadmap"></a>
-
-## 未来规划
-
-- [ ] 图片生成模型支持
-- [ ] 视频生成模型支持
-- [ ] ComfyUI 工作流支持
-
-以上为后续规划，具体能力和开放时间以实际发布为准。
 
 ---
 

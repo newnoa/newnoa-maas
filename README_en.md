@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://newnoa.com">
+  <a href="https://newnoa.ai">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./assets/newnoa-logo-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="./assets/newnoa-logo-light.svg">
@@ -33,14 +33,14 @@
 </p>
 <p align="center">Put a spare Android phone to work routing support tickets or transcribing voice notes, and leave more memory free on your computer.</p>
 
-<h3 align="center">🌐 Official website: <a href="https://newnoa.com">newnoa.com</a></h3>
+<h3 align="center">🌐 Official website: <a href="https://newnoa.ai">newnoa.ai</a></h3>
 
 <p align="center">
   <a href="./README.md">简体中文</a> | <strong>English</strong>
 </p>
 
 <p align="center">
-  <a href="#introduction">About</a> · <a href="#remote-vibe-coding">Vibe Coding</a> · <a href="#screenshots">Preview</a> · <a href="#scenarios">Uses</a> · <a href="#capabilities">Features</a> · <a href="#getting-started">Start</a> · <a href="#usage-notes">Guide</a> · <a href="#open-source">Source</a> · <a href="#roadmap">Roadmap</a> · <a href="#contact">Contact</a> · <a href="#acknowledgments">Thanks</a>
+  <a href="#introduction">About</a> · <a href="#remote-vibe-coding">Vibe Coding</a> · <a href="#screenshots">Preview</a> · <a href="#scenarios">Uses</a> · <a href="#capabilities">Features</a> · <a href="#getting-started">Start</a> · <a href="#usage-notes">Guide</a> · <a href="#open-source">Source</a> · <a href="#contact">Contact</a> · <a href="#acknowledgments">Thanks</a>
 </p>
 
 ---
@@ -137,6 +137,7 @@ Click a screenshot to view the full-size image. These are desktop client feature
 | On a laptop, with your development environment on another workstation | Connect to a supported agent on the target computer and move the task forward in the environment already set up there |
 | Working with several computers | Choose the target computer and session for each project, keeping tasks running on their respective hosts |
 | Reduce token usage in long conversations and coding tasks | Enable compression in the client’s Proxy Settings to trim redundant context and reduce token consumption |
+| Keep a long conversation or coding task going when the primary route fails | With backups configured, the NewNoa proxy tries them in order when the primary route is unavailable or at its concurrency limit. Your agent keeps its original API key and model name. |
 
 <a id="capabilities"></a>
 
@@ -209,7 +210,7 @@ Download one International desktop installer. A separate Mainland China installe
 
 International login availability is checked using the geographic location of the accessing IP address. Logins from mainland China are restricted; selecting International does not bypass server enforcement. This regional rule applies to login only, not registration. Registration availability is controlled by a separate platform setting.
 
-You can also open the [website workspace](https://www.newnoa.com/login) with the same edition selection, defaults and account. It requires no installation. Use the desktop client for local capabilities such as model publishing and the local proxy.
+You can also open the [website workspace](https://newnoa.ai/login) with the same edition selection, defaults and account. It requires no installation. Use the desktop client for local capabilities such as model publishing and the local proxy.
 
 [Download the unified client from Releases](https://github.com/newnoa/newnoa-maas/releases)
 
@@ -234,7 +235,7 @@ Open **`http://localhost:6060`** in your browser. To connect from another device
 
 > Available platforms, architectures and installers depend on the assets actually published in Releases. Image availability and versions are subject to actual publication. Docker service mode uses its deployment-configured API environment; the login page does not change the container control environment.
 
-If you do not have your own model, start with the platform's community models. Visit [newnoa.com](https://newnoa.com) to learn more.
+If you do not have your own model, start with the platform's community models. Visit [newnoa.ai](https://newnoa.ai) to learn more.
 
 <a id="usage-notes"></a>
 
@@ -257,16 +258,6 @@ NewNoa has open-sourced **Go Core** and **Go Server** to work with the community
 This repository is licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0-only)](./LICENSE). Third-party components remain subject to their respective licenses.
 
 Use and redistribution are subject to the licenses and third-party notices in each component's repository.
-
-<a id="roadmap"></a>
-
-## Roadmap
-
-- [ ] Image generation model support
-- [ ] Video generation model support
-- [ ] ComfyUI workflow support
-
-These are planned capabilities. Availability and release dates depend on actual releases.
 
 ---
 

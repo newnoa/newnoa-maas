@@ -40,7 +40,7 @@
 </p>
 
 <p align="center">
-  <a href="#introduction">About</a> · <a href="#remote-vibe-coding">Vibe Coding</a> · <a href="#screenshots">Preview</a> · <a href="#scenarios">Uses</a> · <a href="#capabilities">Features</a> · <a href="#getting-started">Start</a> · <a href="#usage-notes">Guide</a> · <a href="#open-source">Source</a> · <a href="#contact">Contact</a> · <a href="#acknowledgments">Thanks</a>
+  <a href="#introduction">Project Introduction</a> · <a href="#remote-vibe-coding">Remote Vibe Coding</a> · <a href="#screenshots">Product Screenshots</a> · <a href="#scenarios">Use Cases</a> · <a href="#capabilities">Core Capabilities</a> · <a href="#getting-started">Getting Started</a> · <a href="#usage-notes">Usage Notes</a> · <a href="#open-source">Open Source</a> · <a href="#contact">Contact Us</a> · <a href="#acknowledgments">Acknowledgments</a>
 </p>
 
 ---

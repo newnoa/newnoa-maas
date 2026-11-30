@@ -170,6 +170,12 @@ Service mode also lets applications, automation programs, and smart devices on y
 
 Enable compression in the NewNoa client’s **Proxy Settings** to compress context, trim redundant content, and reduce token consumption, making long conversations and Vibe Coding more economical.
 
+### Automatic model failover with one API key
+
+Automatic failover is designed for LLM requests sent through the NewNoa proxy. Your agent uses one primary API key. If the primary route reaches its concurrency limit, stays unavailable after reconnecting, or the upstream balance for your hosted model is insufficient, the proxy tries backups in your configured order.
+
+The design supports up to five backup API keys for other models, your local models, or your hosted models. Each backup key can have multiple model mappings, with exact name matching where no mapping is set. Your agent keeps its original model name, and fallback requests use the same token compression settings.
+
 ### Keep call records and usage data
 
 NewNoa can save call records and track usage with the following databases:
@@ -292,6 +298,7 @@ NewNoa benefits from the work of the open-source community. We thank the authors
 | [Orca](https://github.com/stablyai/orca) | Research and design references for remote coding agents, cross-device sessions, and task collaboration. |
 | [Headroom](https://github.com/headroomlabs-ai/headroom) | Research and design references for context compression, token optimization, and reducing redundant model input. |
 | [LiteLLM](https://github.com/BerriAI/litellm) | Research and design references for model service integration, protocol adaptation, and usage handling. |
+| [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) | Design inspiration for model routing, ordered backups, and automatic failover. |
 | [gofrp / FRP](https://github.com/fatedier/frp) | Foundational capabilities for network traversal and relayed connections. |
 | [EasyTier](https://github.com/EasyTier/EasyTier) | Foundational capabilities for NAT traversal, peer-to-peer connectivity, and virtual networking. |
 

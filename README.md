@@ -172,6 +172,12 @@ NewNoa 提供 OpenAI、Anthropic 兼容接口，减少接入现有工具和应�
 
 通过 NewNoa 客户端的「代理设置」开启压缩，压缩上下文、精简冗余内容，减少 Token 消耗，让长对话和 Vibe Coding 更省。
 
+### 模型自动切换，让智能体沿用同一把密钥
+
+模型自动切换的设计面向通过 NewNoa 代理调用的大语言模型。智能体使用同一把主 API 密钥。当主线路并发已满、多次重连仍不可用，或个人线上模型的上游余额不足时，代理按用户设置的顺序尝试备用模型。
+
+设计支持最多 5 把备用 API 密钥，可选其他模型、个人本地模型或个人线上模型。每把备用密钥可设置多条模型映射，未设置时按同名匹配。切换时智能体沿用原模型名，备用请求继续使用当前 Token 压缩设置。
+
 ### 调用记录与用量留存
 
 NewNoa 可以帮助你保存调用记录、统计用量，并支持以下数据库：
@@ -294,6 +300,7 @@ NewNoa 的开发受益于开源社区的积累。感谢以下项目的作者、�
 | [Orca](https://github.com/stablyai/orca) | 为远程编码智能体、多端会话与任务协作体验提供研究和设计参考。 |
 | [Headroom](https://github.com/headroomlabs-ai/headroom) | 为上下文压缩、Token 优化与减少冗余模型输入提供研究和设计参考。 |
 | [LiteLLM](https://github.com/BerriAI/litellm) | 为多模型服务接入、协议适配与用量处理提供研究和设计参考。 |
+| [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) | 为多模型路由、按顺序尝试备用模型与自动切换策略提供设计参考。 |
 | [gofrp / FRP](https://github.com/fatedier/frp) | 为内网穿透与中继连接提供基础能力。 |
 | [EasyTier](https://github.com/EasyTier/EasyTier) | 为 NAT 穿透、点对点连接与虚拟网络提供基础能力。 |
 

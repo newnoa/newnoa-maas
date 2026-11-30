@@ -42,7 +42,7 @@
 </p>
 
 <p align="center">
-  <a href="#introduction">介绍</a> · <a href="#remote-vibe-coding">Vibe Coding</a> · <a href="#screenshots">预览</a> · <a href="#scenarios">场景</a> · <a href="#capabilities">功能</a> · <a href="#getting-started">快速使用</a> · <a href="#usage-notes">说明</a> · <a href="#open-source">开源</a> · <a href="#contact">联系</a> · <a href="#acknowledgments">致谢</a>
+  <a href="#introduction">项目介绍</a> · <a href="#remote-vibe-coding">远程 Vibe Coding</a> · <a href="#screenshots">界面预览</a> · <a href="#scenarios">适合哪些场景</a> · <a href="#capabilities">核心能力</a> · <a href="#getting-started">快速使用</a> · <a href="#usage-notes">使用说明</a> · <a href="#open-source">开源范围</a> · <a href="#contact">联系我们</a> · <a href="#acknowledgments">开源社区致谢</a>
 </p>
 
 ---

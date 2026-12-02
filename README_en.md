@@ -29,9 +29,9 @@
 </p>
 
 <p align="center">
-  <strong>🚀 Vibe Coding from your phone · Continue the same agent session across computers</strong>
+  <strong>🚀 Vibe Coding from phones and tablets · Continue the same agent session across devices</strong>
 </p>
-<p align="center">Put a spare Android phone to work routing support tickets or transcribing voice notes, and leave more memory free on your computer.</p>
+<p align="center">Host and publish models locally on phones and tablets. Let a spare device route support tickets or transcribe voice notes, and keep your computer’s memory free.</p>
 
 <h3 align="center">🌐 Official website: <a href="https://newnoa.ai">newnoa.ai</a></h3>
 
@@ -63,18 +63,18 @@ You can also get started without a GPU machine of your own. NewNoa offers commun
 
 <a id="remote-vibe-coding"></a>
 
-## 🚀 Remote Vibe Coding: connect from your phone, keep your computer coding
+## 🚀 Remote Vibe Coding from phones and tablets
 
-An idea comes to you when your computer is out of reach. You are at the office, but your project and development environment are at home. NewNoa lets you keep directing the agent on your project computer from a phone or another computer, and turn those ideas into code.
+An idea comes to you when your computer is out of reach. You are at the office, but your project and development environment are at home. NewNoa lets you keep directing the agent on your project computer from a phone, tablet, or another computer, and turn those ideas into code.
 
-**You bring your phone. Your computer keeps the project. Describe what you need and put your existing development environment to work.**
+**You bring your phone or tablet. Your computer keeps the project. Describe what you need and put your existing development environment to work.**
 
 ### Switch devices and keep the conversation going
 
 How it works:
 
 1. **Prepare your project computer.** Enable remote hosting in the NewNoa desktop client, choose a supported agent and specify the project directory, and let NewNoa launch the agent.
-2. **Join from a phone or another computer.** Sign in with the same NewNoa account, select the executor, target computer, and session, and continue describing what you need.
+2. **Join from a phone, tablet, or another computer.** Sign in with the same NewNoa account, select the executor, target computer, and session, and continue describing what you need.
 3. **Keep working on the same project.** Follow progress, add instructions to the current task, and respond to tool approvals. The agent on the project computer performs the code changes and tests.
 
 **Supported agents:** Codex CLI / Claude Code / Hermes Agent / OpenClaw / Pi Agent / OpenCode
@@ -129,11 +129,13 @@ Click a screenshot to view the full-size image. These are desktop client feature
 | Make more use of a fast local deployment | Access your optimized prefill and decode performance remotely |
 | Avoid large models for simple tasks | Choose 4B, 9B, or even sub-1B models where appropriate to reduce unnecessary compute and cost |
 | Use specialized models beyond chat | Support scenarios such as automatic speech recognition (ASR), decision-making, and recommendations |
+| Turn a spare phone or tablet into a model server | Publish a small model locally on your phone or tablet and call it from your computer or other devices, freeing up memory on your workstation |
+| Offload routine tasks to a phone or tablet | Run specialized models for support ticket routing or speech-to-text and call them from your own automations |
 | Share models with friends and colleagues | Authorize access and track the associated calls and usage |
 | Connect automation and smart devices | Use service mode to provide model APIs to programs and devices that can call them |
-| Out and about with only your phone | Open NewNoa on your phone, connect to the coding agent on your home computer, describe a change, read replies, and refine the task as you Vibe Code |
+| Out and about with only your phone or tablet | Open NewNoa, connect to the coding agent on your home computer, describe a change, read replies, and refine the task as you Vibe Code |
 | At the office, with your project on your home computer | Use NewNoa on your office computer to connect to your home computer with hosting enabled, and ask its agent to edit code and run tests in the original project |
-| Leaving home after starting a task on your computer | Continue the same agent session from your phone, with the existing conversation and project context |
+| Leaving home after starting a task on your computer | Continue the same agent session from your phone or tablet, with the existing conversation and project context |
 | On a laptop, with your development environment on another workstation | Connect to a supported agent on the target computer and move the task forward in the environment already set up there |
 | Working with several computers | Choose the target computer and session for each project, keeping tasks running on their respective hosts |
 | Reduce token usage in long conversations and coding tasks | Enable compression in the client’s Proxy Settings to trim redundant context and reduce token consumption |

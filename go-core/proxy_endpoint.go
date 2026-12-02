@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,19 +47,6 @@ func (c *core) configureProxyEndpoint(ip string, testOnly bool) (map[string]any,
 		}
 		started := time.Now()
 		transport := &http.Transport{Proxy: nil, DisableKeepAlives: true}
-		if !net.ParseIP(ip).IsLoopback() {
-			config := c.server.TLSConfig
-			if config == nil || len(config.Certificates) == 0 {
-				return nil, errors.New("LAN TLS certificate is unavailable")
-			}
-			leaf, err := x509.ParseCertificate(config.Certificates[0].Certificate[0])
-			if err != nil {
-				return nil, err
-			}
-			roots := x509.NewCertPool()
-			roots.AddCert(leaf)
-			transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
-		}
 		client := &http.Client{Timeout: 3 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		defer client.CloseIdleConnections()
 		request, _ := http.NewRequest(http.MethodHead, proxyEndpointURL(ip, fmt.Sprint(c.proxyPortValue()))+"/models", nil)

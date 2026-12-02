@@ -13,7 +13,7 @@
 <h3 align="center">MaaS · Model as a Service</h3>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.5.9--beta-blue?style=flat" alt="version v0.5.9-beta">
+  <img src="https://img.shields.io/badge/version-v0.5.13--beta-blue?style=flat" alt="version v0.5.13-beta">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-999999?style=flat" alt="platform Windows | macOS | Linux">
   <img src="https://img.shields.io/badge/built%20with-Electron-orange?style=flat" alt="built with Electron">
 </p>
@@ -212,16 +212,16 @@ International login availability is checked using the geographic location of the
 
 You can also open the [website workspace](https://newnoa.ai/login) with the same edition selection, defaults and account. It requires no installation. Use the desktop client for local capabilities such as model publishing and the local proxy.
 
-[v0.5.9-beta release notes](https://github.com/newnoa/newnoa-maas/releases/tag/v0.5.9)
+[v0.5.13-beta release notes](https://github.com/newnoa/newnoa-maas/releases/tag/v0.5.13)
 
 | Platform | Downloads |
 | --- | --- |
-| macOS Apple Silicon | [DMG](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-arm64.dmg) · [ZIP](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-arm64.zip) · [tar.gz](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-arm64.tar.gz) |
-| macOS Intel | [DMG](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-x64.dmg) · [ZIP](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-x64.zip) · [tar.gz](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-x64.tar.gz) |
-| Windows x64 | [EXE](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-windows-x64.exe) |
-| Windows ARM64 | [EXE](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-windows-arm64.exe) |
-| Linux x64 | [DEB](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-linux-amd64.deb) · [RPM](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-linux-x86_64.rpm) · [AppImage](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-linux-x86_64.AppImage) |
-| Android | [Phone APK](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/NewNoa-0.5.9-android-phone.apk) · [Tablet APK](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/NewNoa-0.5.9-android-tablet.apk) |
+| macOS Apple Silicon | [DMG](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-macos-arm64.dmg) · [ZIP](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-macos-arm64.zip) · [tar.gz](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-macos-arm64.tar.gz) |
+| macOS Intel | [DMG](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-macos-x64.dmg) · [ZIP](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-macos-x64.zip) · [tar.gz](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-macos-x64.tar.gz) |
+| Windows x64 | [EXE](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-windows-x64.exe) |
+| Windows ARM64 | [EXE](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-windows-arm64.exe) |
+| Linux x64 | [DEB](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-linux-amd64.deb) · [RPM](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-linux-x86_64.rpm) · [AppImage](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/newnoa-0.5.13-linux-x86_64.AppImage) |
+| Android | [Phone APK](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/NewNoa-0.5.13-android-phone.apk) · [Tablet APK](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.13/NewNoa-0.5.13-android-tablet.apk) |
 
 macOS DMGs are available from the [official website](https://newnoa.ai/#downloads).
 
@@ -234,7 +234,7 @@ docker run -d \
   -p 6060:6060 \
   -p 18222:18222 \
   -v /yourpath:/data \
-  newnoa/newnoa-maas:v0.5.9
+  newnoa/newnoa-maas:v0.5.13
 ```
 
 Open **`http://localhost:6060`** in your browser. To connect from another device, replace `localhost` with the Docker host's LAN IP address.

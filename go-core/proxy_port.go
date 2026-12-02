@@ -100,12 +100,16 @@ func (c *core) proxyListenAddress() string {
 	}
 	return fmt.Sprintf("%s:%d", host, c.proxyPortValue())
 }
+func proxyEndpointURL(host, port string) string {
+	return "http://" + net.JoinHostPort(host, port) + "/v1"
+}
+
 func (c *core) proxyEndpoints() []string {
-	if c.proxyLAN && c.endpointIP != "" {
-		return []string{proxyEndpointURL(c.endpointIP, fmt.Sprint(c.proxyPortValue()))}
-	}
 	if !c.proxyLAN {
 		return []string{c.proxyBaseURL() + "/v1"}
+	}
+	if ip := net.ParseIP(c.endpointIP); ip.IsPrivate() {
+		return []string{proxyEndpointURL(c.endpointIP, fmt.Sprint(c.proxyPortValue()))}
 	}
 	conn, err := net.Dial("udp", "192.0.2.1:80")
 	if err != nil {

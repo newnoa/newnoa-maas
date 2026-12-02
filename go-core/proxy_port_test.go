@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -135,6 +136,10 @@ func TestProxyEndpointsShowOnlyLANAddresses(t *testing.T) {
 	}
 	if len(got) == 1 && (strings.Contains(got[0], "127.0.0.1") || strings.Contains(got[0], "://172.17.") || strings.Contains(got[0], "://172.18.") || strings.Contains(got[0], "://172.19.") || strings.Contains(got[0], "://172.20.") || strings.Contains(got[0], "://172.22.") || strings.Contains(got[0], "://172.23.")) {
 		t.Fatalf("non-LAN endpoint exposed: %s", got[0])
+	}
+	c.endpointIP = "127.0.0.1"
+	if old := c.proxyEndpoints(); !slices.Equal(old, got) {
+		t.Fatalf("stored loopback must not override the LAN address: %v, want %v", old, got)
 	}
 	c.proxyLAN = false
 	got = c.proxyEndpoints()

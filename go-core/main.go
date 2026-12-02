@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -924,21 +923,12 @@ func (c *core) startProxyOn(secret string, port int, allowLAN bool) error {
 			return fmt.Errorf("create proxy listener: %w", err)
 		}
 	}
-	var lanTLS *tls.Config
-	if allowLAN {
-		cert, err := c.lanCertificate(port)
-		if err != nil {
-			serverListener.Close()
-			return fmt.Errorf("prepare LAN TLS certificate: %w", err)
-		}
-		lanTLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
-	}
 	if port != c.proxyPortValue() {
 		c.pending = nil
 	}
 	c.proxyPort = port
 	c.proxyLAN = allowLAN
-	c.server = &http.Server{TLSConfig: lanTLS, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, Handler: instrumentCoreHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c.server = &http.Server{ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384, Handler: instrumentCoreHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, forwarded := r.Header[http.CanonicalHeaderKey("X-Newnoa-Public-Proxy")]; forwarded {
 			if public == nil {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -1082,11 +1072,7 @@ func (c *core) startProxyOn(secret string, port int, allowLAN bool) error {
 	if !reserved {
 		c.proxyListener = serverListener
 	}
-	if lanTLS != nil {
-		go server.Serve(lanTLSListener{serverListener, lanTLS})
-	} else {
-		go server.Serve(serverListener)
-	}
+	go server.Serve(serverListener)
 	c.historyEvents.publishService()
 
 	return nil
@@ -1272,7 +1258,7 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 	case "proxy.compression.set":
 		return c.configureCompression(raw)
 	case "proxy.status":
-		return map[string]any{"compression": c.compressionStatus(), "running": c.server != nil, "address": c.proxyListenAddress(), "baseUrls": c.proxyEndpoints(), "lanTLS": true, "port": c.proxyPortValue(), "allowLAN": c.proxyLAN, "endpointIP": c.endpointIP, "runtimeMode": runtimeMode()}, nil
+		return map[string]any{"compression": c.compressionStatus(), "running": c.server != nil, "address": c.proxyListenAddress(), "baseUrls": c.proxyEndpoints(), "port": c.proxyPortValue(), "allowLAN": c.proxyLAN, "endpointIP": c.endpointIP, "runtimeMode": runtimeMode()}, nil
 	case "proxy.start":
 		secret, port, err := c.proxyStartParams(raw)
 		if err != nil {

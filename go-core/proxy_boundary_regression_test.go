@@ -1,12 +1,9 @@
 package main
 
 import (
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -139,26 +136,4 @@ func TestLoopbackProxyEnforcesManagedCredentials(t *testing.T) {
 	if len(forwarded) != 1 || forwarded[0] != "GET /v1/models "+upstream {
 		t.Fatalf("fixture upstream received unexpected requests: %v", forwarded)
 	}
-}
-
-func TestLANProxyStartupFailsWithUnusableCertificateStorage(t *testing.T) {
-	c := fixedGatewayTestCore(t.TempDir(), "http://127.0.0.1:8091")
-	defer c.close()
-
-	port := availableProxyPort(t)
-	path := filepath.Join(c.home, ".newnoa", fmt.Sprintf("lan-proxy-%d-certificate.pem", port))
-	if err := os.MkdirAll(path, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.startProxyOn("", port, true); err == nil || !strings.Contains(err.Error(), "prepare LAN TLS certificate") {
-		t.Fatalf("expected certificate preparation to stop startup, got %v", err)
-	}
-	if c.server != nil || c.proxyServerListener != nil {
-		t.Fatal("failed startup left a proxy running")
-	}
-	listener, err := reserveProxyListener(port, true)
-	if err != nil {
-		t.Fatalf("failed startup left the port occupied: %v", err)
-	}
-	listener.Close()
 }

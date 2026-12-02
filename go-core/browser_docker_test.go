@@ -72,7 +72,7 @@ func TestDockerProxyStatusAdvertisesRequestHostNotLoopback(t *testing.T) {
 			t.Fatalf("missing Docker runtime: %s", w.Body.String())
 		}
 		if host == "192.168.1.8:6060" {
-			if len(result.BaseURLs) != 1 || result.BaseURLs[0] != "https://192.168.1.8:18222/v1" {
+			if len(result.BaseURLs) != 1 || result.BaseURLs[0] != "http://192.168.1.8:18222/v1" {
 				t.Fatalf("bad advertised URL: %v", result.BaseURLs)
 			}
 		} else if len(result.BaseURLs) != 0 {

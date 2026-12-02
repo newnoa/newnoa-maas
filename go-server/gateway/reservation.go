@@ -81,7 +81,12 @@ func knownTextInput(body map[string]any, path string) bool {
 		}
 		for _, value := range messages {
 			message, ok := value.(map[string]any)
-			if !ok || !serializedText(message["content"]) {
+			if !ok {
+				return false
+			}
+			content := message["content"]
+			if !serializedText(content) &&
+				!(path == "/v1/chat/completions" && content == nil && textOnlyToolTurn(message)) {
 				return false
 			}
 			for key := range message {
@@ -101,6 +106,28 @@ func knownTextInput(body map[string]any, path string) bool {
 		return serializedText(body["query"]) && serializedText(body["documents"])
 	}
 	return false
+}
+
+// Chat assistants can omit content when the turn contains only function calls.
+func textOnlyToolTurn(message map[string]any) bool {
+	calls, ok := message["tool_calls"].([]any)
+	if message["role"] != "assistant" || !ok || len(calls) == 0 {
+		return false
+	}
+	for _, value := range calls {
+		call, ok := value.(map[string]any)
+		if !ok || call["type"] != "function" {
+			return false
+		}
+		id, validID := call["id"].(string)
+		function, ok := call["function"].(map[string]any)
+		name, validName := function["name"].(string)
+		_, validArguments := function["arguments"].(string)
+		if !ok || !validID || id == "" || !validName || name == "" || !validArguments || len(call) != 3 || len(function) != 2 {
+			return false
+		}
+	}
+	return true
 }
 
 func serializedText(value any) bool {

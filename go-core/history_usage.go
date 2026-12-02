@@ -6,7 +6,12 @@ import (
 	"strings"
 )
 
+var videoHistoryFields = []string{"videoResolution", "videoOutputSeconds", "videoReferenceSeconds", "videoOutputPointsPerSecond", "videoReferencePointsPerSecond", "videoReferenceBillingMode"}
+
 func recoverHistoryUsage(value map[string]any) {
+	if value["modelCategory"] == "video" || value["modelType"] == "video" || value["protocol"] == peernet.VideoPath {
+		value["modelCategory"], value["modelType"] = "video", "video"
+	}
 	if value["callerSource"] == nil {
 		if source := peernet.KnownCallerSource(historyText(value["agent"])); source != "" {
 			value["callerSource"] = source
@@ -58,10 +63,26 @@ func historyModelCategory(value map[string]any) string {
 	return "text"
 }
 
-// Speech uses the existing text storage leaf; reporting separates ASR by its recorded type.
+// Audio records share the text storage leaf and are filtered by their recorded model type.
 func historyStorageLeaf(category string) string {
-	if category == "audio" {
+	if category == "video" || category == "audio" || category == "music" || category == "asr" {
 		return "text"
 	}
 	return category
+}
+
+// Storage is still partitioned into text/image, while reporting uses the API's audio category.
+func validHistoryRecordCategory(value map[string]any) bool {
+	if value["modelCategory"] == nil {
+		return true
+	}
+	switch historyText(value["modelCategory"]) {
+	case "text", "image":
+		return true
+	case "video":
+		return value["modelType"] == nil || value["modelType"] == "video"
+	case "audio":
+		return value["modelType"] == "music" || value["modelType"] == "asr"
+	}
+	return false
 }

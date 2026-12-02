@@ -25,6 +25,17 @@ import (
 	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 )
 
+var configureFRPCProcess = func(*exec.Cmd) {}
+
+type connectorFRPProcess struct {
+	done  <-chan struct{}
+	err   func() error
+	ready func(context.Context, ...string) bool
+	stop  func()
+}
+
+var embeddedFRP func(context.Context, string) (connectorFRPProcess, error)
+
 var errDeviceUnavailable = errors.New("device credential unavailable")
 var errDeviceAdmission = errors.New("device admission temporarily unavailable")
 
@@ -39,6 +50,8 @@ type connector struct {
 	usageQueuePaused                                    bool
 	overlay                                             *overlayProvider
 	peerURL, peerPin, peerAddress, tunnelSecret         string
+	peerCertificateDER                                  string
+	peerLANFile                                         string
 	stopPeer                                            func()
 	stopping                                            bool
 	stopCleanup                                         sync.Once
@@ -102,9 +115,12 @@ func (c *core) startConnector(nodeID, credential, ownerID, purpose string) error
 	if err != nil {
 		return err
 	}
-	binary, err := verifiedFRPC()
-	if err != nil {
-		return err
+	var binary string
+	if embeddedFRP == nil {
+		binary, err = verifiedFRPC()
+		if err != nil {
+			return err
+		}
 	}
 	localPolicy, err := configuredSupplyPolicy("domestic")
 	if err != nil {
@@ -126,7 +142,7 @@ func (c *core) startConnector(nodeID, credential, ownerID, purpose string) error
 	remotePolicy.edition = "overseas"
 	n.remoteUpstream = remotePolicy.client(0)
 	n.remoteUpstream.Transport = telemetryTransport{next: n.remoteUpstream.Transport, propagate: false, route: "desktop.model"}
-	if purpose == "serving" {
+	if purpose == "serving" && embeddedFRP == nil {
 		address := os.Getenv("NEWNOA_PEER_ADDR")
 		advertised := os.Getenv("NEWNOA_PEER_URL")
 		stopPeer, pin, peerErr := n.startPeer(address, advertised)
@@ -421,22 +437,28 @@ func (n *connector) attempt(lease nodeLease) error {
 	if err = os.WriteFile(ca, []byte(lease.FRP.TrustedCA), 0600); err != nil {
 		return err
 	}
-	statusListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	statusPort := statusListener.Addr().(*net.TCPAddr).Port
-	statusListener.Close()
 	_, localPort, _ := net.SplitHostPort(n.address)
 	port, _ := strconv.Atoi(localPort)
-	statusPassword := randomToken()
 	config := map[string]any{
 		"serverAddr": lease.FRP.ServerAddr, "serverPort": lease.FRP.ServerPort, "loginFailExit": true,
 		"metadatas": map[string]any{"nodeId": n.nodeID, "epoch": strconv.FormatInt(lease.Epoch, 10), "credential": lease.Credential},
 		"transport": map[string]any{"protocol": protocol, "tls": map[string]any{"enable": true, "trustedCaFile": ca, "serverName": lease.FRP.ServerName}, "heartbeatInterval": 10, "heartbeatTimeout": 30},
-		"webServer": map[string]any{"addr": "127.0.0.1", "port": statusPort, "user": "newnoa", "password": statusPassword},
 		"log":       map[string]any{"to": "console", "level": "error"},
 		"proxies":   []any{map[string]any{"name": lease.FRP.ProxyName, "type": "tcp", "localIP": "127.0.0.1", "localPort": port, "remotePort": lease.FRP.RemotePort}},
+	}
+	var statusPort int
+	var statusPassword string
+	if embeddedFRP == nil {
+		statusListener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+		if listenErr != nil {
+			return listenErr
+		}
+		statusPort = statusListener.Addr().(*net.TCPAddr).Port
+		statusListener.Close()
+		statusPassword = randomToken()
+		config["webServer"] = map[string]any{
+			"addr": "127.0.0.1", "port": statusPort, "user": "newnoa", "password": statusPassword,
+		}
 	}
 	proxyNames := []string{lease.FRP.ProxyName}
 	if n.purpose == "serving" && n.peerAddress != "" {
@@ -467,23 +489,17 @@ func (n *connector) attempt(lease nodeLease) error {
 	if err = os.WriteFile(path, raw, 0600); err != nil {
 		return err
 	}
-	cmd := exec.Command(n.binary, "-c", path)
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
 	n.setStage("process")
-	if err = cmd.Start(); err != nil {
+	var process connectorFRPProcess
+	if embeddedFRP != nil {
+		process, err = embeddedFRP(n.ctx, path)
+	} else {
+		process, err = startExternalFRP(n.binary, path, statusPort, statusPassword)
+	}
+	if err != nil {
 		return err
 	}
-	exited := make(chan struct{})
-	var commandError error
-	go func() { commandError = cmd.Wait(); close(exited) }()
-	defer func() {
-		cmd.Process.Kill()
-		select {
-		case <-exited:
-		case <-time.After(2 * time.Second):
-		}
-	}()
+	defer process.stop()
 	defer func() {
 		if n.isStopping() {
 			n.finishStop()
@@ -493,26 +509,19 @@ func (n *connector) attempt(lease nodeLease) error {
 	defer readyDeadline.Stop()
 	probe := time.NewTicker(250 * time.Millisecond)
 	defer probe.Stop()
-	statusClient := &http.Client{Timeout: time.Second}
 	n.setStage("tunnel")
 	online := false
 	for !online {
 		select {
 		case <-n.ctx.Done():
 			return n.ctx.Err()
-		case <-exited:
+		case <-process.done:
 			n.setStage("process")
-			return commandError
+			return process.err()
 		case <-readyDeadline.C:
 			return errors.New("FRP tunnel startup timed out")
 		case <-probe.C:
-			req, _ := http.NewRequestWithContext(n.ctx, "GET", fmt.Sprintf("http://127.0.0.1:%d/api/status", statusPort), nil)
-			req.SetBasicAuth("newnoa", statusPassword)
-			res, err := statusClient.Do(req)
-			if err != nil {
-				continue
-			}
-			online = frpProxyRunning(res, proxyNames...)
+			online = process.ready(n.ctx, proxyNames...)
 		}
 	}
 	n.setStage("ready")
@@ -520,16 +529,49 @@ func (n *connector) attempt(lease nodeLease) error {
 		return err
 	}
 	n.setState("online", lease.Epoch)
-	if n.peerURL != "" {
-		_, port, _ := net.SplitHostPort(n.peerAddress)
-		number, _ := strconv.Atoi(port)
-		provider, _ := startOverlayProvider(n.ctx, n.nodeID, lease.Epoch, n.tunnelSecret, number)
+	var registeredPeer peerNetworkState
+	var provider *overlayProvider
+	setProvider := func(value *overlayProvider) {
 		n.mu.Lock()
-		n.overlay = provider
+		n.overlay = value
 		n.mu.Unlock()
-		defer func() { provider.Stop(); n.mu.Lock(); n.overlay = nil; n.mu.Unlock() }()
-		if err = n.call(n.ctx, "/connector/"+n.nodeID+"/peer", map[string]any{"epoch": lease.Epoch, "url": n.peerURL, "certificateSha256": n.peerPin, "tunnelSecret": n.tunnelSecret, "overlay": provider != nil}, nil); err != nil {
+		provider = value
+	}
+	stopProvider := func() {
+		active := provider
+		setProvider(nil)
+		active.Stop()
+	}
+	defer stopProvider()
+	updatePeer := func() error {
+		current := n.currentPeerNetwork()
+		if current == registeredPeer {
+			return nil
+		}
+		if !current.cellular && (registeredPeer.url == "" || registeredPeer.cellular) {
+			_, port, _ := net.SplitHostPort(n.peerAddress)
+			number, _ := strconv.Atoi(port)
+			next, _ := startOverlayProvider(n.ctx, n.nodeID, lease.Epoch, n.tunnelSecret, number)
+			setProvider(next)
+		}
+		if err := n.publishPeer(lease.Epoch, current, !current.cellular && provider != nil); err != nil {
 			return err
+		}
+		if current.cellular && provider != nil {
+			stopProvider()
+		}
+		registeredPeer = current
+		return nil
+	}
+	var networkChanges <-chan time.Time
+	if n.peerURL != "" {
+		if err = updatePeer(); err != nil {
+			return err
+		}
+		if n.peerLANFile != "" {
+			networkTicker := time.NewTicker(time.Second)
+			defer networkTicker.Stop()
+			networkChanges = networkTicker.C
 		}
 	}
 	n.mu.Lock()
@@ -546,18 +588,15 @@ func (n *connector) attempt(lease nodeLease) error {
 		select {
 		case <-n.ctx.Done():
 			return n.ctx.Err()
-		case <-exited:
+		case <-process.done:
 			n.setStage("process")
-			return commandError
-		case <-ticker.C:
-			req, _ := http.NewRequestWithContext(n.ctx, "GET", fmt.Sprintf("http://127.0.0.1:%d/api/status", statusPort), nil)
-			req.SetBasicAuth("newnoa", statusPassword)
-			res, probeError := statusClient.Do(req)
-			running := false
-			if probeError == nil {
-				running = frpProxyRunning(res, proxyNames...)
+			return process.err()
+		case <-networkChanges:
+			if err = updatePeer(); err != nil {
+				return err
 			}
-			if !running {
+		case <-ticker.C:
+			if !process.ready(n.ctx, proxyNames...) {
 				n.setStage("tunnel")
 				return errors.New("FRP tunnel unavailable")
 			}
@@ -567,6 +606,37 @@ func (n *connector) attempt(lease nodeLease) error {
 			}
 		}
 	}
+}
+
+func startExternalFRP(binary, config string, statusPort int, statusPassword string) (connectorFRPProcess, error) {
+	cmd := exec.Command(binary, "-c", config)
+	configureFRPCProcess(cmd)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		return connectorFRPProcess{}, err
+	}
+	done := make(chan struct{})
+	var exitErr error
+	go func() { exitErr = cmd.Wait(); close(done) }()
+	statusClient := &http.Client{Timeout: time.Second}
+	return connectorFRPProcess{
+		done: done,
+		err:  func() error { return exitErr },
+		ready: func(ctx context.Context, names ...string) bool {
+			req, _ := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("http://127.0.0.1:%d/api/status", statusPort), nil)
+			req.SetBasicAuth("newnoa", statusPassword)
+			res, err := statusClient.Do(req)
+			return err == nil && frpProxyRunning(res, names...)
+		},
+		stop: func() {
+			cmd.Process.Kill()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		},
+	}, nil
 }
 func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !n.updateGate.begin() {
@@ -592,12 +662,18 @@ func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if probe {
 		wirePath = strings.TrimPrefix(wirePath, "/probe")
 	}
+	geminiTarget := *r.URL
+	geminiTarget.Path = wirePath
+	gemini, validGemini := peernet.ParseGeminiRequest(r.Method, &geminiTarget)
+	geminiExecution := validGemini && gemini.IsInference() && !evaluation &&
+		(!probe || publicationProbe && gemini.Operation == peernet.GeminiGenerateContent)
 	models := probe && !publicationProbe && wirePath == "/v1/models"
+	speed := probe && !publicationProbe && wirePath == localSpeedPath
 	if (purpose == "evaluation") != evaluation || probe && purpose != "serving" {
 		http.Error(w, "request purpose does not match lease", 403)
 		return
 	}
-	if (models && r.Method != "GET" || !models && r.Method != "POST") || (wirePath == imageEditPath && (probe || evaluation)) || (!evaluation && !models && !historyInferencePath(wirePath)) || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	if !geminiExecution && ((models && r.Method != "GET" || !models && r.Method != "POST") || (wirePath == imageEditPath && (probe || evaluation)) || (!evaluation && !models && !speed && !historyInferencePath(wirePath)) || r.URL.RawQuery != "" || r.URL.ForceQuery) {
 		http.Error(w, "not allowed", 404)
 		return
 	}
@@ -676,13 +752,21 @@ func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Endpoint, Model, APIKey, Edition, DeploymentID string
 		UsageReporting                                 bool `json:"usageReporting"`
 		Revision                                       int64
+		SpeedContext                                   int             `json:"speedContext"`
 		HTTPMethod                                     string          `json:"httpMethod"`
 		InferencePath                                  string          `json:"inferencePath"`
 		ExecutionDeadlineAt                            json.RawMessage `json:"executionDeadlineAt"`
 	}
 	bound := raw
+	protocol := wirePath
+	if geminiExecution {
+		protocol = peernet.GeminiModelsPath
+	}
 	if !evaluation || r.URL.Path != "/evaluation/v1/chat/completions" {
 		prefix := r.Method + " " + wirePath + "\n"
+		if geminiExecution {
+			prefix = r.Method + " " + geminiTarget.RequestURI() + "\n"
+		}
 		if asr {
 			prefix += contentType + "\n"
 		}
@@ -693,7 +777,7 @@ func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	claim := map[string]any{"permit": permit, "gatewayId": gateway, "epoch": ep, "bodyDigest": hash(bound)}
 	if probe {
-		claim["httpMethod"], claim["inferencePath"] = r.Method, wirePath
+		claim["httpMethod"], claim["inferencePath"] = r.Method, protocol
 	}
 	if err = n.call(ctx, consume+requestID+"/consume", claim, &target); err != nil {
 		if errors.Is(err, errDeviceAdmission) {
@@ -708,12 +792,14 @@ func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var capture *usageCapture
 	if target.UsageReporting && !evaluation && !probe && n.usageStore != nil {
 		capture = newUsageCapture(false)
-		capture.protocol = wirePath
+		capture.protocol = protocol
 		capture.report.Status = "failed"
 		defer func() { n.saveUsage(capture, requestID, ep, gateway) }()
 	}
 	var cancel context.CancelFunc
-	if evaluation || probe {
+	if speed {
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Minute)
+	} else if evaluation || probe {
 		ctx, cancel = context.WithTimeout(ctx, legacyExecutionTimeout)
 	} else {
 		var deadlineErr error
@@ -724,7 +810,7 @@ func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer cancel()
-	if probe && (target.HTTPMethod != r.Method || target.InferencePath != wirePath) {
+	if probe && (target.HTTPMethod != r.Method || target.InferencePath != protocol) {
 		http.Error(w, "probe target scope mismatch", 409)
 		return
 	}
@@ -738,8 +824,32 @@ func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := policy.endpoint(target.Endpoint)
-	if err != nil || !models && body["model"] != target.Model {
+	modelMatches := models || body["model"] == target.Model
+	if geminiExecution {
+		authorizedTarget, valid := peernet.GeminiGenerateTarget(target.Model, gemini.Operation == peernet.GeminiStreamGenerateContent)
+		modelMatches = valid && authorizedTarget.RequestURI() == geminiTarget.RequestURI() && target.InferencePath == protocol
+	}
+	if err != nil || !modelMatches {
 		http.Error(w, "local target mismatch", 409)
+		return
+	}
+	if speed {
+		// Only the consumed API permit selects the stage and local service.
+		if intValue, ok := body["contextTokens"].(float64); !ok || intValue != float64(target.SpeedContext) {
+			http.Error(w, "invalid benchmark stage", http.StatusConflict)
+			return
+		}
+		client := policy.client(0)
+		defer client.CloseIdleConnections()
+		ctx = context.WithValue(ctx, localSpeedExecution{}, true)
+		measurement, err := measureLocalSpeed(ctx, client, u, target.Model, target.APIKey, target.SpeedContext)
+		if err != nil {
+			http.Error(w, "local runtime did not return a benchmark measurement", http.StatusUnprocessableEntity)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Newnoa-Probe-Upstream", "1")
+		json.NewEncoder(w).Encode(measurement)
 		return
 	}
 	var endpointPing peernet.EndpointPing
@@ -757,12 +867,24 @@ func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	path := wirePath
 	base := modelServiceBase(u.Path)
+	if models {
+		base = strings.TrimSuffix(base, peernet.GeminiModelsPath)
+		base = strings.TrimSuffix(base, "/v1beta")
+	}
 	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
 		path = strings.TrimPrefix(path, "/v1")
 	}
 	u.Path = base + path
 	u.RawPath = ""
-	up, err := http.NewRequestWithContext(ctx, r.Method, u.String(), bytes.NewReader(raw))
+	upstream := u.String()
+	if geminiExecution {
+		upstream, err = peernet.GeminiUpstreamURL(target.Endpoint, &geminiTarget)
+		if err != nil {
+			http.Error(w, "invalid Gemini target", http.StatusBadGateway)
+			return
+		}
+	}
+	up, err := http.NewRequestWithContext(ctx, r.Method, upstream, bytes.NewReader(raw))
 	if err != nil {
 		http.Error(w, "invalid target", 502)
 		return
@@ -780,9 +902,12 @@ func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if target.APIKey != "" {
-		if wirePath == "/v1/messages" {
+		switch {
+		case wirePath == "/v1/messages":
 			up.Header.Set("X-Api-Key", target.APIKey)
-		} else {
+		case geminiExecution:
+			up.Header.Set("X-Goog-Api-Key", target.APIKey)
+		default:
 			up.Header.Set("Authorization", "Bearer "+target.APIKey)
 		}
 	}
@@ -857,7 +982,7 @@ func (n *connector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if readErr != nil {
 			if capture != nil {
 				capture.counts()
-				if readErr == io.EOF && !capture.invalid && res.StatusCode >= 200 && res.StatusCode < 300 && (!capture.stream || capture.completed) {
+				if readErr == io.EOF && !capture.invalid && res.StatusCode >= 200 && res.StatusCode < 300 && (!(capture.stream || geminiExecution) || capture.completed) {
 					capture.report.Status = "succeeded"
 				}
 			}

@@ -176,7 +176,7 @@ func TestImageHistoryExportUsesCategoryAndAPISnapshot(t *testing.T) {
 }
 
 func TestImageCategoryValidation(t *testing.T) {
-	query := historyQuery{ModelCategory: "video"}
+	query := historyQuery{ModelCategory: "unsupported"}
 	if query.validate() == nil {
 		t.Fatal("invalid category accepted")
 	}

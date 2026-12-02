@@ -15,8 +15,11 @@ test('release build stamps the binary and manifest with the same validated versi
   for(const version of [undefined,'0.1.127']){
    if(version===undefined)delete process.env.NEWNOA_RELEASE_VERSION;else process.env.NEWNOA_RELEASE_VERSION=version;
    commands.length=0;written.clear();
-   await import(`./build-core.mjs?test=${run++}`);
-   const expected=version??'0.4.7';
+   const {releaseVersion}=await import(`./build-core.mjs?test=${run++}`);
+   assert.equal(releaseVersion(),'0.5.9');
+   assert.equal(releaseVersion('0.1.127'),'0.1.127');
+   assert.throws(()=>releaseVersion(''),/numeric SemVer/);
+   const expected=version??'0.5.9';
    assert.equal(commands[0][commands[0].indexOf('-ldflags')+1],`-X main.buildVersion=${expected}`);
    const manifest=JSON.parse([...written].find(([file])=>file.endsWith('core-manifest.json'))[1]);
    assert.equal(manifest.version,expected);assert.equal(manifest.protocol,1);

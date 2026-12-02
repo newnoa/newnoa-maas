@@ -110,6 +110,14 @@ func TestModelTestASRUsesCredentialTypeMultipartAndNativeSSE(t *testing.T) {
 		}
 		defer file.Close()
 		data, _ := io.ReadAll(file)
+		wantConsent := ""
+		if calls == 2 {
+			wantConsent = "1"
+		}
+		if h.Header.Get("X-Newnoa-Save-ASR-Audio") != wantConsent || r.Header.Get("X-Newnoa-Save-ASR-Audio") != "" {
+			t.Error("incorrect audio part consent")
+		}
+
 		if string(data) != "RIFFfixture" || h.Filename != "sample.wav" || h.Header.Get("Content-Type") != "audio/wav" {
 			t.Error("audio changed")
 		}
@@ -137,6 +145,12 @@ func TestModelTestASRUsesCredentialTypeMultipartAndNativeSSE(t *testing.T) {
 	if response.Code != 200 || response.Body.String() != stream || calls != 1 {
 		t.Fatal(response.Code, response.Body.String(), calls)
 	}
+	consenting := strings.Replace(asrTestBody([]byte("RIFFfixture")), `"audio":{`, `"audio":{"saveForPlayback":true,`, 1)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, modelTestRequest(consenting))
+	if response.Code != 200 || calls != 2 {
+		t.Fatal(response.Code, calls)
+	}
 	if c.history == nil {
 		t.Fatal("missing history policy check")
 	}
@@ -151,7 +165,7 @@ func TestModelTestASRUsesCredentialTypeMultipartAndNativeSSE(t *testing.T) {
 		}
 		response = httptest.NewRecorder()
 		handler.ServeHTTP(response, modelTestRequest(body))
-		if response.Code != 422 || calls != 1 {
+		if response.Code != 422 || calls != 2 {
 			t.Fatal("credential type mismatch executed", response.Code, calls)
 		}
 	}

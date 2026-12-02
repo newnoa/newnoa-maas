@@ -52,23 +52,7 @@ func testPublicKeyThroughRealServerTLSGRPC(t *testing.T, key string, preferred b
 		io.WriteString(w, `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`)
 	}))
 	defer upstream.Close()
-	certServer, ca := gatewayTLSFixture(t, http.NotFoundHandler(), false)
-	pair := certServer.TLS.Certificates[0]
-	certServer.Close()
-	dir := t.TempDir()
-	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]})
-	priv, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(dir, "cert.pem"), cert, 0600)
-	os.WriteFile(filepath.Join(dir, "key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: priv}), 0600)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bind := listener.Addr().String()
-	listener.Close()
+	dir, bind, ca := gatewayFixtureAddress(t)
 	origin := "https://" + bind
 	if preferred {
 		config, _ := json.Marshal(map[string]string{"id": "public-proof-node", "address": origin, "internalAddress": bind, "trustedCa": ca, "transport": "grpc"})
@@ -143,46 +127,7 @@ func testPublicKeyThroughRealServerTLSGRPC(t *testing.T, key string, preferred b
 		}
 	}))
 	defer api.Close()
-	binary := filepath.Join(dir, "gateway")
-	build := exec.Command("go", "build", "-o", binary, ".")
-	build.Dir = filepath.Join("..", "newnoa-maas-server", "gateway")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build real test Go Server: %v %s", err, out)
-	}
-	log, err := os.Create(filepath.Join(dir, "gateway.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer log.Close()
-	child := exec.Command(binary)
-	child.Env = append(os.Environ(), "NEWNOA_INTERNAL_TOKEN="+internal, "NEWNOA_CONTROL_URL="+api.URL, "NEWNOA_GATEWAY_ID=public-proof-node", "NEWNOA_GATEWAY_BIND="+bind, "NEWNOA_GATEWAY_ADVERTISE_ADDR="+origin, "NEWNOA_GATEWAY_TLS_CERT_FILE="+filepath.Join(dir, "cert.pem"), "NEWNOA_GATEWAY_TLS_KEY_FILE="+filepath.Join(dir, "key.pem"), "NEWNOA_EGRESS_ALLOW_HOSTS=127.0.0.1", "NEWNOA_FRP_OWNER_CONFIG=[]", "NEWNOA_OTEL_ENABLED=false")
-	child.Stdout, child.Stderr = log, log
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		child.Process.Signal(syscall.SIGTERM)
-		done := make(chan error, 1)
-		go func() { done <- child.Wait() }()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			child.Process.Kill()
-			<-done
-		}
-	}()
-	endpoint := gatewayEndpoint{ID: "public-proof-node", Address: origin, Transport: "grpc", TrustedCA: ca}
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		if _, err := probeGatewayReady(t.Context(), endpoint); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			raw, _ := os.ReadFile(filepath.Join(dir, "gateway.log"))
-			t.Fatalf("Go Server not ready: %s", raw)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	endpoint := launchFixtureGateway(t, dir, bind, ca, internal, api.URL)
 	originalBody := `{"model":"fixture","messages":[{"role":"user","content":"fixture"}],"max_tokens":8}`
 	for _, kind := range []string{"unsigned", "forged", "expired", "other-node", "body-changed", "duplicated-proof", "duplicated-caller"} {
 		raw := originalBody
@@ -255,4 +200,72 @@ func testPublicKeyThroughRealServerTLSGRPC(t *testing.T, key string, preferred b
 	if response.Code != 200 || upstreamCalls.Load() != 1 || admissions.Load() != 1 || finishes.Load() != 1 || meterSequence.Load() < 2 {
 		t.Fatalf("real Core→TLSgRPC→Server status=%d upstream=%d admissions=%d finalized=%d body=%s", response.Code, upstreamCalls.Load(), admissions.Load(), finishes.Load(), response.Body.String())
 	}
+}
+
+func gatewayFixtureAddress(t *testing.T) (string, string, string) {
+	t.Helper()
+	certServer, ca := gatewayTLSFixture(t, http.NotFoundHandler(), false)
+	pair := certServer.TLS.Certificates[0]
+	certServer.Close()
+	dir := t.TempDir()
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]})
+	priv, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "cert.pem"), cert, 0600)
+	os.WriteFile(filepath.Join(dir, "key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: priv}), 0600)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind := listener.Addr().String()
+	listener.Close()
+	return dir, bind, ca
+}
+
+func launchFixtureGateway(t *testing.T, dir, bind, ca, internal, apiURL string) gatewayEndpoint {
+	t.Helper()
+	origin := "https://" + bind
+	binary := filepath.Join(dir, "gateway")
+	build := exec.Command("go", "build", "-o", binary, ".")
+	build.Dir = filepath.Join("..", "newnoa-maas-server", "gateway")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build real test Go Server: %v %s", err, out)
+	}
+	log, err := os.Create(filepath.Join(dir, "gateway.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { log.Close() })
+	child := exec.Command(binary)
+	child.Env = append(os.Environ(), "NEWNOA_INTERNAL_TOKEN="+internal, "NEWNOA_CONTROL_URL="+apiURL, "NEWNOA_GATEWAY_ID=public-proof-node", "NEWNOA_GATEWAY_BIND="+bind, "NEWNOA_GATEWAY_ADVERTISE_ADDR="+origin, "NEWNOA_GATEWAY_TLS_CERT_FILE="+filepath.Join(dir, "cert.pem"), "NEWNOA_GATEWAY_TLS_KEY_FILE="+filepath.Join(dir, "key.pem"), "NEWNOA_VIDEO_RECEIPT_DIR="+filepath.Join(dir, "receipts"), "NEWNOA_EGRESS_ALLOW_HOSTS=127.0.0.1", "NEWNOA_FRP_OWNER_CONFIG=[]", "NEWNOA_OTEL_ENABLED=false")
+	child.Stdout, child.Stderr = log, log
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		child.Process.Signal(syscall.SIGTERM)
+		done := make(chan error, 1)
+		go func() { done <- child.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			child.Process.Kill()
+			<-done
+		}
+	})
+	endpoint := gatewayEndpoint{ID: "public-proof-node", Address: origin, Transport: "grpc", TrustedCA: ca}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := probeGatewayReady(t.Context(), endpoint); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			raw, _ := os.ReadFile(filepath.Join(dir, "gateway.log"))
+			t.Fatalf("Go Server not ready: %s", raw)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return endpoint
 }

@@ -71,7 +71,7 @@ func TestModelBenchmarkRequiresCompletedStreamAndUsage(t *testing.T) {
 }
 
 func TestModelHealthOnlyReadsCatalogForEveryInferenceProtocol(t *testing.T) {
-	for _, path := range []string{"", "/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/images/generations", "/v1/embeddings", "/v1/rerank", "/v1/systemone", "/v1/audio/transcriptions"} {
+	for _, path := range []string{"", "/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/images/generations", "/v1/embeddings", "/v1/rerank", "/v1/systemone", "/v1/audio/transcriptions", "/v1/music/generations"} {
 		t.Run(path, func(t *testing.T) {
 			for _, success := range []bool{true, false} {
 				s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

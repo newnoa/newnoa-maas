@@ -14,6 +14,80 @@ import (
 	"time"
 )
 
+func TestDockerServiceSessionKeepsEditionWithinConfiguredEnvironment(t *testing.T) {
+	for _, base := range []string{"https://api.newnoa.", "https://sit-api.newnoa.", "https://dev-api.newnoa."} {
+		for _, suffix := range []string{"ai", "com"} {
+			s := newDockerServiceSession(nil, base+suffix)
+			if got := s.editionControl("domestic"); got != base+"com" {
+				t.Errorf("%s: mainland API = %s", s.control, got)
+			}
+			if got := s.editionControl("overseas"); got != base+"ai" {
+				t.Errorf("%s: international API = %s", s.control, got)
+			}
+			id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+			state := dockerSessionState{
+				SessionID: id, Token: "ses_" + strings.Repeat("a", 43),
+				RefreshToken: "ref_" + strings.Repeat("b", 43), ExpiresAt: time.Now().Add(time.Minute),
+				Account: map[string]any{"id": id, "role": "user"},
+			}
+			for _, allowed := range []string{"", base + "com", base + "ai"} {
+				state.Control = allowed
+				if !s.valid(state) {
+					t.Errorf("%s: rejected control origin %q", s.control, allowed)
+				}
+			}
+			state.Control = "https://unrelated.invalid"
+			if s.valid(state) {
+				t.Errorf("%s: accepted an unrelated control origin", s.control)
+			}
+		}
+	}
+	custom := "https://control.example"
+	if got := newDockerServiceSession(nil, custom).editionControl("overseas"); got != custom {
+		t.Errorf("configured custom API changed to %s", got)
+	}
+}
+
+func TestDockerServiceSessionRevokesMismatchedEdition(t *testing.T) {
+	t.Setenv("NEWNOA_RUNTIME_MODE", "docker")
+	const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	refresh := "ref_" + strings.Repeat("b", 43)
+	var revoked atomic.Bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/service-sessions":
+			json.NewEncoder(w).Encode(dockerSessionState{
+				SessionID: id, Token: "ses_" + strings.Repeat("a", 43), RefreshToken: refresh,
+				ExpiresAt: time.Now().Add(time.Minute),
+				Account:   map[string]any{"id": id, "role": "user", "edition": "domestic"},
+			})
+		case "/api/v1/auth/service-sessions/revoke":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["sessionId"] != id || body["refreshToken"] != refresh {
+				t.Error("revocation did not carry the returned session identity")
+			}
+			revoked.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected API route %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+	c := newCore(t.TempDir(), api.URL)
+	defer c.shutdown()
+	session := newDockerServiceSession(&browserAccount{core: c}, api.URL)
+	request := httptest.NewRequest("POST", "http://localhost/api/local/session", nil)
+	request.Header.Set("X-Newnoa-Session", "1")
+	request.Header.Set("X-Newnoa-Edition", "overseas")
+	request.Header.Set("Authorization", "Bearer login")
+	response := httptest.NewRecorder()
+	session.handler().ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || !revoked.Load() || session.state.Token != "" {
+		t.Fatalf("mismatched session status %d, revoked %t", response.Code, revoked.Load())
+	}
+}
+
 func TestDockerServiceSessionRotatesSingleFlightAndSurvivesRestart(t *testing.T) {
 	t.Setenv("NEWNOA_RUNTIME_MODE", "docker")
 	var rotations atomic.Int32

@@ -7,6 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -14,7 +17,9 @@ import (
 func TestCompressionDailyStatsPersistAndIsolateAccounts(t *testing.T) {
 	c := newCore(t.TempDir(), "https://example.invalid")
 	defer c.shutdown()
-	now := time.Date(2026, 11, 18, 16, 0, 0, 0, time.UTC)
+	year, month, day := time.Now().In(compressionZone).Date()
+	midnight := time.Date(year, month, day, 0, 0, 0, 0, compressionZone)
+	now := midnight.UTC()
 	if err := c.recordCompressionStats(context.Background(), "account-a", 1000, 700, now); err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +33,7 @@ func TestCompressionDailyStatsPersistAndIsolateAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	stats, err := c.readCompressionStats("account-a", now)
-	if err != nil || stats.BeforeTokens != 1500 || stats.AfterTokens != 1200 || stats.Requests != 2 || stats.Day != "2026-11-19" {
+	if err != nil || stats.BeforeTokens != 1500 || stats.AfterTokens != 1200 || stats.Requests != 2 || stats.Day != midnight.Format(time.DateOnly) {
 		t.Fatalf("%+v %v", stats, err)
 	}
 	h, _ := c.historyStore()
@@ -51,8 +56,13 @@ func TestCompressionCountersMatchForwardedBodyAndDisabledRequests(t *testing.T) 
 	c := newCore(t.TempDir(), "https://example.invalid")
 	defer c.shutdown()
 	raw := compressionRequest("/v1/chat/completions", compressionFixture())
+	const id = "81bc02ad-d602-48c6-8012-a3c6824b6cee"
 	var forwarded []byte
-	handler := c.compressInference(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { forwarded, _ = io.ReadAll(r.Body); w.WriteHeader(200) }))
+	handler := c.compressInference(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwarded, _ = io.ReadAll(r.Body)
+		w.Header().Set("X-Newnoa-Request", id)
+		w.WriteHeader(200)
+	}))
 	send := func() {
 		r := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewReader(raw))
 		r.Header.Set("Content-Type", "application/json")
@@ -64,6 +74,10 @@ func TestCompressionCountersMatchForwardedBodyAndDisabledRequests(t *testing.T) 
 		t.Fatal("body was not compressed")
 	}
 	before, after := countCompressionTokens(raw), countCompressionTokens(forwarded)
+	saved, err := c.requestCompression("account-a", []string{id}, time.Now())
+	if err != nil || saved[id] != strconv.Itoa(before-after) {
+		t.Fatalf("request savings did not match forwarded body: %+v %v", saved, err)
+	}
 	if _, err := c.configureCompression(json.RawMessage(`{"enabled":false}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -143,5 +157,114 @@ func TestCompressionStatisticsCannotWaitForBusyHistoryConnection(t *testing.T) {
 	err = c.recordCompressionStats(ctx, "account", 100, 80, time.Now())
 	if err == nil || time.Since(started) > 100*time.Millisecond {
 		t.Fatal("cancellation ignored", err)
+	}
+}
+
+func TestCompressionSavingsAreBoundToTheRequestAndAccount(t *testing.T) {
+	c := newCore(t.TempDir(), "https://example.invalid")
+	defer c.shutdown()
+	now := time.Now()
+	request := "81bc02ad-d602-48c6-8012-a3c6824b6cee"
+	if err := c.recordRequestCompression(context.Background(), "first", request, 26, now); err != nil {
+		t.Fatal(err)
+	}
+	own, err := c.requestCompression("first", []string{request}, now)
+	if err != nil || own[request] != "26" {
+		t.Fatalf("missing savings for owner: %v %v", own, err)
+	}
+	other, err := c.requestCompression("second", []string{request}, now)
+	if err != nil || len(other) != 0 {
+		t.Fatalf("other account could read request: %v %v", other, err)
+	}
+	expired, err := c.requestCompression("first", []string{request}, now.AddDate(0, 0, 7))
+	if err != nil || len(expired) != 0 {
+		t.Fatalf("expired request retained: %v %v", expired, err)
+	}
+}
+
+func TestCompressionSavingsReportUnavailableHistoryWithoutOverwritingIt(t *testing.T) {
+	home := t.TempDir()
+	blocked := filepath.Join(home, ".newnoa")
+	if err := os.WriteFile(blocked, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := newCore(home, "https://example.invalid")
+	defer c.shutdown()
+	now := time.Now()
+	id := "81bc02ad-d602-48c6-8012-a3c6824b6cee"
+	if err := c.recordRequestCompression(context.Background(), "account", id, 4, now); err == nil {
+		t.Fatal("recording succeeded with unavailable history")
+	}
+	if rows, err := c.requestCompression("account", []string{id}, now); err == nil || rows != nil {
+		t.Fatalf("reading unavailable history produced %v, %v", rows, err)
+	}
+	if raw, err := os.ReadFile(blocked); err != nil || string(raw) != "existing" {
+		t.Fatalf("existing file was affected: %v", err)
+	}
+}
+
+func TestCompressionRequestStatsRPCPreservesSavedValuesAndReportsUnavailableStorage(t *testing.T) {
+	const owner = "00000000-0000-0000-0000-000000000001"
+	const other = "00000000-0000-0000-0000-000000000002"
+	const id = "81bc02ad-d602-48c6-8012-a3c6824b6cee"
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer fixture-owner":
+			_, _ = io.WriteString(w, `{"id":"00000000-0000-0000-0000-000000000001"}`)
+		case "Bearer fixture-other":
+			_, _ = io.WriteString(w, `{"id":"00000000-0000-0000-0000-000000000002"}`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer api.Close()
+	c := newCore(t.TempDir(), api.URL)
+	c.control = api.URL
+	defer c.shutdown()
+	now := time.Now()
+	if err := c.recordRequestCompression(context.Background(), owner, id, 26, now); err != nil {
+		t.Fatal(err)
+	}
+	// A duplicate observation must not revise the first measurement.
+	if err := c.recordRequestCompression(context.Background(), owner, id, 99, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.recordRequestCompression(context.Background(), other, id, 8, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.recordRequestCompression(context.Background(), owner, id, 0, now); err == nil {
+		t.Fatal("nonpositive request savings accepted")
+	}
+	command := func(session string) (compressionDailyStats, error) {
+		raw, err := json.Marshal(map[string]any{"session": session, "requestIds": []string{id}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.compressionStatsCommand(raw)
+	}
+	for _, tc := range []struct{ session, saved string }{{"fixture-owner", "26"}, {"fixture-other", "8"}} {
+		stats, err := command(tc.session)
+		if err != nil || len(stats.SavedByRequest) != 1 || stats.SavedByRequest[id] != tc.saved {
+			t.Fatalf("savings for %s = %v, %v", tc.session, stats, err)
+		}
+	}
+	for _, raw := range []string{
+		`{"session":"fixture-owner","requestIds":[]}`,
+		`{"session":"fixture-owner","requestIds":["invalid"]}`,
+		`{"session":"fixture-rejected","requestIds":["81bc02ad-d602-48c6-8012-a3c6824b6cee"]}`,
+	} {
+		if _, err := c.compressionStatsCommand(json.RawMessage(raw)); err == nil {
+			t.Fatal("invalid request statistics command accepted")
+		}
+	}
+	h, err := c.historyStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if stats, err := command("fixture-owner"); err == nil || stats.SavedByRequest != nil {
+		t.Fatalf("storage failure reported as successful request statistics: %v, %v", stats, err)
 	}
 }

@@ -119,3 +119,75 @@ func TestTranscriptionRejectsAmbiguousOrUnsupportedFields(t *testing.T) {
 		t.Fatal("duplicate disposition accepted")
 	}
 }
+
+func TestExplicitSourceAudioConsentIsLocalToGateway(t *testing.T) {
+	build := func(header, raw string) []byte {
+		return []byte("--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n" + header + "\r\n" + raw + "\r\n--b--\r\n")
+	}
+	for _, consent := range []bool{false, true} {
+		header := ""
+		if consent {
+			header = "X-Newnoa-Save-ASR-Audio: 1\r\n"
+		}
+		raw := build(header, "RIFF...original...")
+		form, err := parseTranscription(raw, "multipart/form-data; boundary=b")
+		if err != nil || (len(form.savedSource) > 0) != consent {
+			t.Fatal(consent, err)
+		}
+		if consent && string(form.savedSource) != "RIFF...original..." {
+			t.Fatal("source changed")
+		}
+		upstream, _, err := form.encode("processed")
+		if err != nil || bytes.Contains(bytes.ToLower(upstream), []byte("save-asr-audio")) || !bytes.Contains(upstream, []byte("RIFF...original...")) {
+			t.Fatal("supplier envelope", err)
+		}
+	}
+	if _, err := parseTranscription(build("X-Newnoa-Save-ASR-Audio: yes\r\n", "abc"), "multipart/form-data; boundary=b"); err == nil {
+		t.Fatal("ambiguous consent")
+	}
+}
+
+func TestSourceRecordingSentOnlyAfterOwnCloudArchiveAcknowledgement(t *testing.T) {
+	const rid = "00000000-0000-0000-0000-000000000001"
+	const key = "00000000-0000-0000-0000-000000000002"
+	for _, mode := range []string{"cloud", "off"} {
+		var order []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			order = append(order, r.URL.Path)
+			switch r.URL.Path {
+			case "/api/v1/client/history/policy":
+				json.NewEncoder(w).Encode(map[string]any{"id": rid, "mode": mode})
+			case "/api/v1/client/history":
+				json.NewEncoder(w).Encode(map[string]any{"saved": true})
+			case "/api/v1/internal/requests/" + rid + "/asr-audio":
+				var entry struct {
+					Audio                    []byte
+					Consent                  bool
+					KeyID, Permit, GatewayID string
+				}
+				if err := json.NewDecoder(r.Body).Decode(&entry); err != nil || !entry.Consent || entry.KeyID != key || entry.Permit != "permit" || entry.GatewayID != "gateway" || string(entry.Audio) != "source" || r.Header.Get("Authorization") != "Bearer internal" {
+					t.Error("incorrect source binding", err)
+				}
+				json.NewEncoder(w).Encode(map[string]bool{"saved": true})
+			default:
+				t.Error("unexpected endpoint", r.URL.Path)
+				w.WriteHeader(400)
+			}
+		}))
+		g := &gateway{api: server.URL, client: server.Client(), id: "gateway", token: "internal"}
+		req := httptest.NewRequest("POST", "/v1/audio/transcriptions", nil)
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=b")
+		raw := []byte("--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nmodel\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file.wav\"\r\n\r\nsource\r\n--b--\r\n")
+		writer, finish := g.captureCloudHistory(httptest.NewRecorder(), req, "user", key, rid, raw, sourceRecording{[]byte("source"), "permit"})
+		writer.Write([]byte(`{"text":"example"}`))
+		finish()
+		server.Close()
+		want := 1
+		if mode == "cloud" {
+			want = 3
+		}
+		if len(order) != want {
+			t.Fatal(mode, order)
+		}
+	}
+}

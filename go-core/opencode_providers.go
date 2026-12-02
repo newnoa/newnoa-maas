@@ -35,6 +35,13 @@ type providerCatalog struct {
 var hanaProviderAlias = regexp.MustCompile(`^[a-zA-Z0-9_.:/-]{1,100}$`)
 var providerAlias = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,100}$`)
 
+func managedProviderModelLimit(agent string) int {
+	if agent == "hana-agent" {
+		return 64
+	}
+	return 100 // Application keys can be granted up to 100 deployments.
+}
+
 func (c *core) providerAccount(session string) (string, error) {
 	if session == "" || c.historySessionRevoked(session) {
 		return "", errors.New("Login required for provider configuration")
@@ -57,7 +64,7 @@ func (c *core) previewManagedProvider(agent, owner, keyID, secret, action string
 	if !nodePattern.MatchString(owner) || !nodePattern.MatchString(keyID) ||
 		(action != "add" && action != "default" && action != "remove" && action != "remove-model") ||
 		(action == "remove" && len(wanted) != 0) || ((action == "default" || action == "remove-model") && len(wanted) != 1) ||
-		(action == "add" && (len(wanted) < 1 || len(wanted) > 64)) {
+		(action == "add" && (len(wanted) < 1 || len(wanted) > managedProviderModelLimit(agent))) {
 		return preview{}, errors.New("Invalid managed provider selection")
 	}
 	aliasPattern := providerAlias
@@ -331,7 +338,7 @@ func (c *core) previewManagedProvider(agent, owner, keyID, secret, action string
 				connection.Models = append(connection.Models, item)
 			}
 		}
-		if len(connection.Models) > 64 {
+		if len(connection.Models) > managedProviderModelLimit(agent) {
 			return preview{}, errors.New("Too many models in one provider")
 		}
 		models := map[string]any{}

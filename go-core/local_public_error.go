@@ -145,7 +145,7 @@ var knownLocalErrors = map[string]string{
 }
 
 var publicAgentNames = map[string]string{
-	"codex": "Codex", "claude-cli": "Claude Code", "claude-desktop": "Claude Desktop", "opencode": "OpenCode",
+	"codex": "Codex", "claude-cli": "Claude Code", "claude-desktop": "Claude Desktop", "opencode": "OpenCode", grokAgent: "Grok Build",
 	"openclaw": "OpenClaw", "pi-agent": "Pi Agent", "hermes-agent": "Hermes Agent", "hana-agent": "HanaAgent",
 }
 

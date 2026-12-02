@@ -25,6 +25,9 @@ func (t imageResponseTransport) RoundTrip(request *http.Request) (*http.Response
 	if index := strings.LastIndex(path, "/v1/"); index >= 0 {
 		path = path[index:]
 	}
+	if request.Context().Value(localSpeedExecution{}) == true && t.execution != nil {
+		return t.execution.RoundTrip(request)
+	}
 	if request.Method == http.MethodPost && historyInferencePath(path) && request.Context().Value(authorizedExecutionContext{}) == true && t.execution != nil {
 		return t.execution.RoundTrip(request)
 	}

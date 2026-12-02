@@ -23,7 +23,23 @@ import (
 
 const maxBody = 1 << 20
 
-var tunnelPath = regexp.MustCompile(`^/tunnels/([a-f0-9-]{36})/([1-9][0-9]*)/(evaluation/|probe/|publication-probe/)?v1/(chat/completions|responses|messages|embeddings|rerank|audio/transcriptions|systemone|images/generations|images/edits|models)$`)
+var tunnelPath = regexp.MustCompile(`^/tunnels/([a-f0-9-]{36})/([1-9][0-9]*)/(evaluation/|probe/|publication-probe/)?v1/(chat/completions|responses|messages|embeddings|rerank|audio/transcriptions|systemone|images/generations|images/edits|models|newnoa/model-speed)$`)
+var geminiTunnelPath = regexp.MustCompile(`^/tunnels/([a-f0-9-]{36})/([1-9][0-9]*)/(publication-probe/)?(v1beta/models/[A-Za-z0-9][A-Za-z0-9._-]{0,127}:(generateContent|streamGenerateContent))$`)
+
+func nativeGeminiTunnel(r *http.Request) []string {
+	if r.URL.RawPath != "" || r.URL.ForceQuery {
+		return nil
+	}
+	match := geminiTunnelPath.FindStringSubmatch(r.URL.Path)
+	if match == nil {
+		return nil
+	}
+	stream := match[5] == "streamGenerateContent"
+	if stream && (match[3] != "" || r.URL.RawQuery != "alt=sse") || !stream && r.URL.RawQuery != "" {
+		return nil
+	}
+	return match
+}
 
 type owner struct {
 	uploads, pluginChecks chan struct{}
@@ -106,13 +122,19 @@ func (o *owner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	match := tunnelPath.FindStringSubmatch(r.URL.Path)
+	nativeGemini := false
+	if match == nil {
+		match = nativeGeminiTunnel(r)
+		nativeGemini = match != nil
+	}
 	probe := match != nil && (match[3] == "probe/" || match[3] == "publication-probe/")
 	models := match != nil && match[3] == "probe/" && match[4] == "models"
 	if models && r.Method != "GET" || !models && r.Method != "POST" {
 		http.Error(w, "POST required", 405)
 		return
 	}
-	if match != nil && (match[4] == "models" && !models || match[4] == "images/edits" && match[3] != "") {
+	speed := match != nil && match[4] == "newnoa/model-speed"
+	if match != nil && (speed && match[3] != "probe/" || match[4] == "models" && !models || match[4] == "images/edits" && match[3] != "") {
 		http.Error(w, "route not allowed", 404)
 		return
 	}
@@ -124,7 +146,7 @@ func (o *owner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if r.URL.Path != "/plugin" && (match == nil || r.URL.RawQuery != "") {
+	if r.URL.Path != "/plugin" && (match == nil || !nativeGemini && r.URL.RawQuery != "") {
 		http.Error(w, "route not allowed", 404)
 		return
 	}
@@ -138,7 +160,7 @@ func (o *owner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestLimit := int64(maxBody)
-	if match != nil && (match[4] == "chat/completions" || match[4] == "audio/transcriptions" || match[4] == "responses" || match[4] == "messages" || match[4] == "images/edits") {
+	if match != nil && (nativeGemini && !probe || match[4] == "chat/completions" || match[4] == "audio/transcriptions" || match[4] == "responses" || match[4] == "messages" || match[4] == "images/edits") {
 		requestLimit = 32 << 20
 	}
 	if r.ContentLength > requestLimit {
@@ -207,7 +229,14 @@ func (o *owner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Only the control plane can select a port; every TCP target stays on this owner host.
-	up, err := http.NewRequestWithContext(r.Context(), r.Method, fmt.Sprintf("http://127.0.0.1:%d/%sv1/%s", route.Port, match[3], match[4]), bytes.NewReader(raw))
+	wirePath := "/" + match[3] + "v1/" + match[4]
+	if nativeGemini {
+		wirePath = "/" + match[3] + match[4]
+		if r.URL.RawQuery != "" {
+			wirePath += "?" + r.URL.RawQuery
+		}
+	}
+	up, err := http.NewRequestWithContext(r.Context(), r.Method, fmt.Sprintf("http://127.0.0.1:%d%s", route.Port, wirePath), bytes.NewReader(raw))
 	if err != nil {
 		http.Error(w, "invalid request", 400)
 		return
@@ -232,7 +261,7 @@ func (o *owner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A non-nil empty body disables Transport's GET replay on reused sockets.
 		up.Body = io.NopCloser(bytes.NewReader(raw))
 	}
-	if match[3] == "" {
+	if match[3] == "" || speed {
 		ctx, cancel := context.WithTimeout(up.Context(), 31*time.Minute)
 		defer cancel()
 		up = up.WithContext(context.WithValue(ctx, ownerExecutionContextKey{}, true))

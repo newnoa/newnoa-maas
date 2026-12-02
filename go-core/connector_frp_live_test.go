@@ -21,9 +21,17 @@ import (
 // Opt-in: real TLS FRPC/FRPS, isolated control simulator; no model calls.
 func TestConnectorRealFRPDiagnostics(t *testing.T) { testConnectorRealFRP(t, false) }
 func TestConnectorRealFRPDrain(t *testing.T)       { testConnectorRealFRP(t, true) }
+
+func TestConnectorEmbeddedFRP(t *testing.T) {
+	if embeddedFRP == nil {
+		t.Skip("requires the embedded FRP build")
+	}
+	testConnectorRealFRP(t, true)
+}
+
 func testConnectorRealFRP(t *testing.T, drain bool) {
 	frpc, frps := os.Getenv("NEWNOA_TEST_FRPC"), os.Getenv("NEWNOA_TEST_FRPS")
-	if frpc == "" || frps == "" {
+	if (embeddedFRP == nil && frpc == "") || frps == "" {
 		t.Skip("set pinned FRPC and FRPS paths")
 	}
 	dir := t.TempDir()

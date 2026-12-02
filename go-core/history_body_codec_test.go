@@ -48,6 +48,26 @@ func TestHistoryBodyCodecLosslessAndVerified(t *testing.T) {
 	}
 }
 
+func TestHistoryBodyPackedMarkerDetectionAcceptsEscapedObjectKeys(t *testing.T) {
+	for _, raw := range []string{
+		`{"_newnoaBody":null}`,
+		`{"\u005fnewnoaBody":{}}`,
+	} {
+		if !historyBodyIsPacked(raw) {
+			t.Fatal("stored packed-body marker was not recognized")
+		}
+	}
+	for _, raw := range []string{
+		`{"request":"_newnoaBody"}`,
+		`{"request":{"\u005fnewnoaBody":{}}}`,
+		`{"_newnoaBody":`,
+	} {
+		if historyBodyIsPacked(raw) {
+			t.Fatal("non-marker content was classified as a packed body")
+		}
+	}
+}
+
 func TestHistoryBodyCodecRejectsLengthHashAndExpansion(t *testing.T) {
 	raw, blocks, err := historyBodyEncode(map[string]any{"request": strings.Repeat("original", 100)})
 	if err != nil {

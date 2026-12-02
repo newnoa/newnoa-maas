@@ -422,7 +422,7 @@ func (a *browserAccount) handler(next http.Handler, control string) http.Handler
 			next.ServeHTTP(w, r)
 			return
 		}
-		localHistory, remoteObserver := false, false
+		localHistory, remoteObserver := r.URL.Path == historyMediaPath, false
 		if r.URL.Path == "/api/local/core" {
 			raw, readErr := io.ReadAll(io.LimitReader(r.Body, browserLocalCommandMaxBytes+1))
 			r.Body = io.NopCloser(bytes.NewReader(raw))
@@ -620,6 +620,7 @@ func serveBrowserAPI(address, control string, port int) error {
 	mux.Handle("/api/local/session", service.handler())
 	mux.HandleFunc("/api/local/capabilities", browserCapabilities)
 	mux.Handle("/api/local/core", browserLocal(local, control))
+	mux.HandleFunc(historyMediaPath, local.historyMediaSave)
 	mux.HandleFunc(remoteEventsPath, local.remoteEventsHTTP)
 	mux.HandleFunc(historyEventsPath, local.historyEventsHTTP)
 	mux.Handle("/api/local/startup", browserStartup(local))
@@ -629,7 +630,14 @@ func serveBrowserAPI(address, control string, port int) error {
 		return err
 	}
 	mux.Handle("/api/local/model-test", modelTest)
-	mux.Handle("/v1/", local.localInference(local.hostedInference(inference)))
+	browserInference := local.withModelFailover(local.hostedInference(inference))
+	mux.Handle("/v1/", local.localInference(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") == "" && !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ses_") {
+			r = r.Clone(r.Context())
+			local.attachProxySession(r)
+		}
+		browserInference.ServeHTTP(w, r)
+	})))
 	if webRoot := os.Getenv("NEWNOA_BROWSER_WEB_ROOT"); webRoot != "" {
 		info, err := os.Stat(webRoot + "/index.html")
 		if err != nil || !info.Mode().IsRegular() {

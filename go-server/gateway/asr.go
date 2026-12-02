@@ -22,6 +22,7 @@ type transcription struct {
 	parts           []audioPart
 	boundary, model string
 	stream          bool
+	savedSource     []byte
 }
 
 func parseTranscription(raw []byte, contentType string) (*transcription, error) {
@@ -42,6 +43,9 @@ func parseTranscription(raw []byte, contentType string) (*transcription, error) 
 		}
 		name := part.FormName()
 		for key, values := range part.Header {
+			if name == "file" && key == "X-Newnoa-Save-Asr-Audio" && len(values) == 1 && values[0] == "1" {
+				continue
+			}
 			if len(values) != 1 || (key != "Content-Disposition" && key != "Content-Type") {
 				return nil, fmt.Errorf("unsupported multipart headers")
 			}
@@ -65,6 +69,9 @@ func parseTranscription(raw []byte, contentType string) (*transcription, error) 
 			}
 			form.model = value
 		case "file":
+			if part.Header.Get("X-Newnoa-Save-ASR-Audio") == "1" {
+				form.savedSource = data
+			}
 			if part.FileName() == "" || len(data) == 0 || len(data) > 20<<20 {
 				return nil, fmt.Errorf("audio file must be nonempty and at most 20 MiB")
 			}

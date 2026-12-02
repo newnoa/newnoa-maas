@@ -146,14 +146,7 @@ func mongoHistoryFilter(viewer string, q historyQuery, cursor bool) (bson.M, err
 			f[pair.k] = bson.M{"$regex": regexp.QuoteMeta(strings.ToLower(pair.v))}
 		}
 	}
-	if q.ModelCategory != "" {
-		f["model_category"] = historyStorageLeaf(q.ModelCategory)
-		if q.ModelCategory == "audio" {
-			f["model_type"] = "asr"
-		} else if q.ModelCategory == "text" {
-			f["model_type"] = bson.M{"$ne": "asr"}
-		}
-	}
+	mongoHistoryCategoryFilter(f, q.ModelCategory)
 	if q.Model != "" {
 		f["$and"] = bson.A{bson.M{"$or": bson.A{bson.M{"model_id": q.Model}, bson.M{"deployment_id": q.Model}}}}
 	}

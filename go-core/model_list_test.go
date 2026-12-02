@@ -1,11 +1,80 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
+
+func TestGeminiModelDiscoveryUsesNativeCatalogAndKey(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/tenant/v1beta/models" ||
+			r.Header.Get("X-Goog-Api-Key") != "fixture-key" || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected Gemini discovery request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Query().Get("pageToken") {
+		case "":
+			w.Write([]byte(`{"models":[{"name":"models/gemini-text","displayName":"Gemini Text","inputTokenLimit":32768,"supportedGenerationMethods":["generateContent"]},{"name":"models/embed","supportedGenerationMethods":["embedContent"]}],"nextPageToken":"page-two"}`))
+		case "page-two":
+			w.Write([]byte(`{"models":[{"name":"models/gemini-next","supportedGenerationMethods":["generateContent"]}]}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	params, err := json.Marshal(map[string]string{"endpoint": server.URL + "/tenant/v1beta", "apiKey": "fixture-key", "inferencePath": "/v1beta/models"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := newCore(t.TempDir(), "").handle("model.list", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, ok := result.([]listedModel)
+	if !ok || len(models) != 2 || requests.Load() != 2 || models[0].ID != "models/gemini-text" ||
+		models[0].Name != "Gemini Text" || models[0].ContextLength != 32768 ||
+		models[0].Endpoint != server.URL+"/tenant" || models[1].ID != "models/gemini-next" {
+		t.Fatalf("unexpected Gemini catalog: %#v, requests=%d", result, requests.Load())
+	}
+}
+
+func TestGeminiOnlineDiscoveryRetainsOnlineAddressPolicy(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/tenant/v1beta/models" ||
+			r.Header.Get("X-Goog-Api-Key") != "fixture-key" || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected online discovery request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Write([]byte(`{"models":[{"name":"models/gemini-online"}]}`))
+	}))
+	defer server.Close()
+	policy := supplyPolicy{
+		edition: "online",
+		lookup: func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
+		},
+		connect: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+		},
+	}
+	const protocol = "/v1beta/models"
+	models, err := listModelsForProtocol("http://gemini.example.test/tenant/v1beta/models", "fixture-key", protocol, policy)
+	if err != nil || len(models) != 1 || models[0].ID != "models/gemini-online" {
+		t.Fatalf("online discovery = %#v, %v", models, err)
+	}
+	if _, err := listModelsForProtocol(server.URL, "fixture-key", protocol, policy); err == nil {
+		t.Fatal("online Gemini discovery accepted a loopback endpoint")
+	}
+}
 
 func TestModelListPreservesPrivateInterfaceAddress(t *testing.T) {
 	addresses, err := net.InterfaceAddrs()

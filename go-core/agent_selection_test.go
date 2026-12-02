@@ -49,7 +49,14 @@ func TestAgentSelectionRechecksGrantSecretAndKeyPause(t *testing.T) {
 	}
 }
 
-func TestOpenCodeRPCRechecksSelectedGrantBeforeWriting(t *testing.T) {
+func TestSingleModelAgentRPCRechecksSelectedGrantBeforeWriting(t *testing.T) {
+	for _, agent := range []string{"opencode", grokAgent} {
+		t.Run(agent, func(t *testing.T) { testSingleModelAgentRPC(t, agent) })
+	}
+}
+
+func testSingleModelAgentRPC(t *testing.T, agent string) {
+	t.Helper()
 	const model = "22222222-2222-4222-8222-222222222222"
 	const key = "11111111-1111-4111-8111-111111111111"
 	const secret = "nn_selected_authorized_key_123456789"
@@ -68,13 +75,13 @@ func TestOpenCodeRPCRechecksSelectedGrantBeforeWriting(t *testing.T) {
 	c := newCore(t.TempDir(), api.URL)
 	c.control = api.URL
 	c.server = &http.Server{}
-	params := map[string]string{"agent": "opencode", "session": "account-session", "apiKey": secret, "model": model}
+	params := map[string]string{"agent": agent, "session": "account-session", "apiKey": secret, "model": model}
 	command := func(method string, p map[string]string) (any, error) {
 		raw, _ := json.Marshal(p)
 		return c.handle(method, raw)
 	}
 	if _, err := command("agent.preview", params); err == nil {
-		t.Fatal("OpenCode preview accepted without a selected account key")
+		t.Fatal("Agent preview accepted without a selected account key")
 	}
 	params["keyId"] = key
 	result, err := command("agent.preview", params)
@@ -83,9 +90,9 @@ func TestOpenCodeRPCRechecksSelectedGrantBeforeWriting(t *testing.T) {
 	}
 	raw, _ := json.Marshal(result)
 	if result.(preview).Content != "" || strings.Contains(string(raw), secret) {
-		t.Fatal("OpenCode preview leaked native configuration or key")
+		t.Fatal("Agent preview leaked native configuration or key")
 	}
-	if _, err := command("agent.preview", map[string]string{"agent": "opencode", "session": params["session"], "apiKey": secret, "model": model}); err == nil {
+	if _, err := command("agent.preview", map[string]string{"agent": agent, "session": params["session"], "apiKey": secret, "model": model}); err == nil {
 		t.Fatal("invalid replacement preview accepted")
 	}
 	if _, err := command("agent.apply", map[string]string{"session": params["session"], "digest": result.(preview).Digest}); err == nil || err.Error() != "preview required" {

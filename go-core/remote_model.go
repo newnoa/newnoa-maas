@@ -4,9 +4,53 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 )
+
+func remoteModelSwitchSupported(agent string) bool {
+	switch agent {
+	case "codex", "claude-cli", "pi-agent", "openclaw", "hermes-agent", "opencode", grokAgent:
+		return true
+	default:
+		return false
+	}
+}
+
+type remoteSessionModelKey struct{}
+
+func remoteUsesSessionModel(agent string) bool {
+	return remoteModelSwitchSupported(agent) && agent != "codex" && agent != "claude-cli"
+}
+
+func withRemoteSessionModel(site remoteSiteLaunch, selected remotePayload) remoteSiteLaunch {
+	site.KeyID = selected.KeyID
+	site.Model = selected.ModelID
+	site.Alias = selected.ModelID
+	return site
+}
+
+func (c *core) remoteModelDisplayName(ctx context.Context, session string, selected remotePayload) string {
+	var keys []struct {
+		ID     string
+		Models []struct{ ID, Name string }
+	}
+	path := "/me/model-tests/keys?activeOnly=true&keyId=" + selected.KeyID + "&modelId=" + selected.ModelID
+	if err := c.remoteHTTP(ctx, "GET", path, session, nil, nil, &keys); err == nil {
+		for _, key := range keys {
+			if key.ID != selected.KeyID {
+				continue
+			}
+			for _, model := range key.Models {
+				if name := strings.TrimSpace(model.Name); model.ID == selected.ModelID && name != "" {
+					return name
+				}
+			}
+		}
+	}
+	return "已选模型"
+}
 
 func (c *core) changeRemoteModel(ctx context.Context, m *remoteManager, target *remoteSession, p remotePayload) error {
 	if err := remoteCheckAuthority(ctx); err != nil {
@@ -45,7 +89,7 @@ func (c *core) changeRemoteModel(ctx context.Context, m *remoteManager, target *
 	resumeID := remoteNativeResumeID(target)
 	provider := m.providers[id]
 	m.mu.Unlock()
-	if agent != "codex" && agent != "claude-cli" {
+	if !remoteModelSwitchSupported(agent) {
 		return errors.New("This native executor does not support remote model switching")
 	}
 	if nativeID == "" || provider == nil {
@@ -76,24 +120,38 @@ func (c *core) changeRemoteModel(ctx context.Context, m *remoteManager, target *
 	if c.server == nil {
 		return errors.New("Start the local model proxy before changing to a NewNoa model")
 	}
-	if _, err = c.remoteSiteSelectionLocked(ctx, session, agent); err != nil {
+	selection, err := c.remoteSiteSelectionLocked(ctx, session, agent)
+	if err != nil {
 		return err
 	}
 	if err = c.validateAgentSelection(ctx, session, p.KeyID, secret.Secret, []string{p.ModelID}); err != nil {
 		return err
 	}
+	displayName := c.remoteModelDisplayName(ctx, session, p)
 	if err = remoteCheckAuthority(ctx); err != nil {
 		return err
 	}
-	preview, err := c.previewWithAPIKey(agent, p.ModelID, secret.Secret, p.ModelID)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if c.pending != nil && c.pending.Digest == preview.Digest {
-			c.pending = nil
+	var replacement *preview
+	if remoteUsesSessionModel(agent) {
+		selection = withRemoteSessionModel(selection, p)
+	} else {
+		proposed, err := c.previewWithAPIKey(agent, p.ModelID, secret.Secret, p.ModelID)
+		if err != nil {
+			return err
 		}
-	}()
+		replacement = &proposed
+		defer func() {
+			if c.pending != nil && c.pending.Digest == proposed.Digest {
+				c.pending = nil
+			}
+		}()
+	}
+	if agent == "hermes-agent" {
+		selection, err = c.remoteHermesContext(ctx, session, selection)
+		if err != nil {
+			return err
+		}
+	}
 	if err = remoteCheckAuthority(ctx); err != nil {
 		return err
 	}
@@ -128,38 +186,37 @@ func (c *core) changeRemoteModel(ctx context.Context, m *remoteManager, target *
 	if err = remoteCheckAuthority(ctx); err != nil {
 		return err
 	}
-	if err = c.apply(preview.Digest, preview.Content); err != nil {
-		return err
-	}
-	c.modelAliasMu.Lock()
-	if err = remoteCheckAuthority(ctx); err != nil {
+	if replacement != nil {
+		if err = c.apply(replacement.Digest, replacement.Content); err != nil {
+			return err
+		}
+		c.modelAliasMu.Lock()
+		if err = remoteCheckAuthority(ctx); err != nil {
+			c.modelAliasMu.Unlock()
+			return err
+		}
+		if c.modelAliases == nil {
+			c.modelAliases = map[string]agentModelRoute{}
+		}
+		for k := range c.modelAliases {
+			if strings.HasPrefix(k, agent+"\n") {
+				delete(c.modelAliases, k)
+			}
+		}
+		c.modelAliases[agent+"\n"+p.ModelID] = agentModelRoute{Model: p.ModelID, Keys: map[string]bool{managedAgentKeyHash(managedAgentKey(secret.Secret)): true}}
 		c.modelAliasMu.Unlock()
-		return err
-	}
-	if c.modelAliases == nil {
-		c.modelAliases = map[string]agentModelRoute{}
-	}
-	for k := range c.modelAliases {
-		if strings.HasPrefix(k, agent+"\n") {
-			delete(c.modelAliases, k)
+		selection, err = c.remoteSiteSelectionLocked(ctx, session, agent)
+		if err != nil {
+			return err
 		}
 	}
-	c.modelAliases[agent+"\n"+p.ModelID] = agentModelRoute{Model: p.ModelID, Keys: map[string]bool{managedAgentKeyHash(managedAgentKey(secret.Secret)): true}}
-	c.modelAliasMu.Unlock()
 	generation := uuid.NewString()
 	m.mu.Lock()
 	m.generations[id] = generation
 	target.Model = ""
-	target.ConfiguredModel = ""
-	target.ConfiguredModelID = ""
-	target.ConfiguredKeyID = ""
 	m.changedLocked(target, "", "model.changeStage", map[string]any{"stage": "resuming"})
 	m.mu.Unlock()
 	if err = remoteCheckAuthority(ctx); err != nil {
-		return err
-	}
-	selection, err := c.remoteSiteSelectionLocked(ctx, session, agent)
-	if err != nil {
 		return err
 	}
 	if m.mintSiteCredential != nil {
@@ -169,7 +226,14 @@ func (c *core) changeRemoteModel(ctx context.Context, m *remoteManager, target *
 		}
 	}
 	ctx = context.WithValue(ctx, remoteSiteLaunchKey{}, selection)
-	resumed, err := m.start(m.providerContext(ctx, id, generation), agent, cwd, resumeID, func(e remoteProviderEvent) { m.providerEvent(id, generation, e) })
+	var wrongSession atomic.Bool
+	resumed, err := m.start(m.providerContext(ctx, id, generation), agent, cwd, resumeID, func(e remoteProviderEvent) {
+		if resumeID != "" && e.NativeID != "" && e.NativeID != resumeID {
+			wrongSession.Store(true)
+			return
+		}
+		m.providerEvent(id, generation, e)
+	})
 	if err != nil {
 		if selection.Revoke != nil {
 			err = errors.Join(err, selection.Revoke(context.Background()))
@@ -177,6 +241,11 @@ func (c *core) changeRemoteModel(ctx context.Context, m *remoteManager, target *
 		return err
 	}
 	m.mu.Lock()
+	if wrongSession.Load() {
+		m.mu.Unlock()
+		_ = resumed.Close()
+		return errors.New("The executor did not restore the original native session")
+	}
 	if m.closed || ctx.Err() != nil || m.generations[id] != generation || target.State == "failed" || target.State == "unknown" {
 		m.mu.Unlock()
 		_ = resumed.Close()
@@ -192,7 +261,7 @@ func (c *core) changeRemoteModel(ctx context.Context, m *remoteManager, target *
 	} else {
 		m.executors[agent].Authorized = false
 	}
-	target.ConfiguredModel = selection.Alias
+	target.ConfiguredModel = displayName
 	target.ConfiguredModelID = selection.Model
 	target.ConfiguredKeyID = selection.KeyID
 	target.Source = "newnoa"

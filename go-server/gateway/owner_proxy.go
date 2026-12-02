@@ -17,7 +17,7 @@ import (
 
 const ownerTunnelPrefix = "/_newnoa/owner"
 
-var ownerTunnelPath = regexp.MustCompile(`^/tunnels/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/([1-9][0-9]*)/(evaluation/|probe/|publication-probe/)?v1/(chat/completions|responses|messages|embeddings|rerank|audio/transcriptions|systemone|images/generations|images/edits|models)$`)
+var ownerTunnelPath = regexp.MustCompile(`^/tunnels/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/([1-9][0-9]*)/(evaluation/|probe/|publication-probe/)?v1/(chat/completions|responses|messages|embeddings|rerank|audio/transcriptions|systemone|images/generations|images/edits|models|newnoa/model-speed)$`)
 
 func newOwnerTunnelProxy(token string, target *url.URL) http.Handler {
 	proxy := &httputil.ReverseProxy{
@@ -63,7 +63,8 @@ func newOwnerTunnelProxy(token string, target *url.URL) http.Handler {
 			return
 		}
 		models := match[3] == "probe/" && match[4] == "models"
-		if (match[4] == "images/edits" && match[3] != "") || (match[4] == "models" && !models) || (match[3] == "evaluation/" && (match[4] == "responses" || match[4] == "messages" || match[4] == "models" || match[4] == "images/generations")) {
+		speed := match[4] == "newnoa/model-speed"
+		if (speed && match[3] != "probe/") || (match[4] == "images/edits" && match[3] != "") || (match[4] == "models" && !models) || (match[3] == "evaluation/" && (match[4] == "responses" || match[4] == "messages" || match[4] == "models" || match[4] == "images/generations")) {
 			fail(w, 404, "Owner route not allowed")
 			return
 		}
@@ -71,7 +72,7 @@ func newOwnerTunnelProxy(token string, target *url.URL) http.Handler {
 			fail(w, 405, "Owner method not allowed")
 			return
 		}
-		if match[3] == "" {
+		if match[3] == "" || speed {
 			ctx, cancel := context.WithTimeout(request.Context(), maxExecutionTimeout+time.Minute)
 			defer cancel()
 			request = request.WithContext(context.WithValue(ctx, executionContextKey{}, true))

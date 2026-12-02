@@ -12,7 +12,26 @@ import (
 // Only API-derived identity and display snapshots can enrich an immutable local body.
 func mergeHistoryTrustedMetadata(value, metadata map[string]any) {
 	settled := value["pointsStatus"] == "known" && metadata["pointsStatus"] != "known" || value["billingPhase"] == "final" && metadata["billingPhase"] != "final"
-	for _, key := range []string{"scope", "callerAccountId", "callerEmail", "publisherAccountId", "deploymentId", "keyId", "modelName", "keyName", "keyPrefix", "inputTokens", "outputTokens", "cacheWriteTokens", "cachedInputTokens", "pointsConsumed", "pointsStatus", "settlementStatus", "settlementReason", "modelCategory", "imageUsage", "imagePricing", "imageCosts", "imageMetadata", "usageSource", "billingPhase", "longContextPricing", "longContextApplied", "longContextThreshold", "pointsMultiplier", "effectivePointsMultiplier", "callerSource", "reasoningEffort", "clientIp", "firstTokenMs", "durationMs", "outputTps"} {
+	if typ := historyModelType(historyText(metadata["modelType"])); typ != "" {
+		value["modelType"] = typ
+	}
+	if metadata["modelCategory"] == "video" {
+		value["modelType"] = "video"
+		for _, key := range videoHistoryFields {
+			if v, exists := metadata[key]; exists && v != nil && (!settled || value[key] == nil) {
+				value[key] = v
+			}
+		}
+	}
+	if mode := metadata["billingMode"]; mode == "PER_REQUEST" || mode == "TOKEN" {
+		value["billingMode"] = mode
+		value["pointsPerRequest"] = metadata["pointsPerRequest"]
+		value["imageOperation"] = metadata["imageOperation"]
+		if !settled || value["requestCount"] == nil {
+			value["requestCount"] = metadata["requestCount"]
+		}
+	}
+	for _, key := range []string{"scope", "callerAccountId", "callerEmail", "publisherAccountId", "deploymentId", "keyId", "modelName", "musicOperation", "musicMaxMode", "keyName", "keyPrefix", "inputTokens", "outputTokens", "cacheWriteTokens", "cachedInputTokens", "pointsConsumed", "pointsStatus", "settlementStatus", "settlementReason", "modelCategory", "imageUsage", "imagePricing", "imageCosts", "imageMetadata", "usageSource", "billingPhase", "longContextPricing", "longContextApplied", "longContextThreshold", "pointsMultiplier", "effectivePointsMultiplier", "callerSource", "reasoningEffort", "clientIp", "firstTokenMs", "durationMs", "outputTps"} {
 		if field, ok := metadata[key]; ok {
 			if field == nil && (key == "usageSource" || key == "billingPhase") {
 				continue
@@ -29,6 +48,11 @@ func mergeHistoryTrustedMetadata(value, metadata map[string]any) {
 			value[key] = field
 		}
 	}
+	if value["billingMode"] == "PER_REQUEST" {
+		for _, key := range []string{"inputTokens", "outputTokens", "cacheWriteTokens", "cachedInputTokens", "imageUsage", "imagePricing", "imageCosts", "pointsMultipliers", "pointsMultiplier", "effectivePointsMultiplier"} {
+			value[key] = nil
+		}
+	}
 }
 func (s *sqlHistoryRepository) Enrich(ctx context.Context, viewer, scope, id string, metadata map[string]any) error {
 	if s.leaves != nil {
@@ -36,7 +60,7 @@ func (s *sqlHistoryRepository) Enrich(ctx context.Context, viewer, scope, id str
 		if e != nil {
 			return e
 		}
-		if cat := historyText(metadata["modelCategory"]); cat != "" && leaf.table != "nn_history_"+cat+"_records" {
+		if cat := historyText(metadata["modelCategory"]); cat != "" && (!validHistoryRecordCategory(metadata) || leaf.table != "nn_history_"+historyStorageLeaf(cat)+"_records") {
 			return errors.New("history category cannot change")
 		}
 		return leaf.Enrich(ctx, viewer, scope, id, metadata)
@@ -59,7 +83,7 @@ func (s *sqlHistoryRepository) Enrich(ctx context.Context, viewer, scope, id str
 	mergeHistoryTrustedMetadata(value, metadata)
 	if s.table == "nn_history_image_records" {
 		value["modelCategory"] = "image"
-	} else if s.table == "nn_history_text_records" {
+	} else if s.table == "nn_history_text_records" && value["modelCategory"] != "audio" && value["modelCategory"] != "video" {
 		value["modelCategory"] = "text"
 	}
 	encoded, err := json.Marshal(value)
@@ -78,7 +102,7 @@ func (s *mongoHistoryRepository) Enrich(ctx context.Context, viewer, scope, id s
 		if e != nil {
 			return e
 		}
-		if cat := historyText(metadata["modelCategory"]); cat != "" && leaf != s.leaves[cat] {
+		if cat := historyText(metadata["modelCategory"]); cat != "" && (!validHistoryRecordCategory(metadata) || leaf != s.leaves[historyStorageLeaf(cat)]) {
 			return errors.New("history category cannot change")
 		}
 		return leaf.Enrich(ctx, viewer, scope, id, metadata)

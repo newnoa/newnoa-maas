@@ -119,7 +119,11 @@ func openChatHistoryAt(directory string) (*chatHistory, error) {
 		return nil, err
 	}
 	h := &chatHistory{db: &historyJournalDatabase{DB: db, bodyDB: bodyDB}, bodies: bodies}
-	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS proxy_compression_daily(account TEXT NOT NULL,day TEXT NOT NULL,before_tokens INTEGER NOT NULL,after_tokens INTEGER NOT NULL,requests INTEGER NOT NULL,PRIMARY KEY(account,day))`); err != nil {
+	if _, err = db.Exec(`
+ CREATE TABLE IF NOT EXISTS proxy_compression_daily(account TEXT NOT NULL,day TEXT NOT NULL,before_tokens INTEGER NOT NULL,after_tokens INTEGER NOT NULL,requests INTEGER NOT NULL,PRIMARY KEY(account,day));
+ CREATE TABLE IF NOT EXISTS proxy_compression_request(account TEXT NOT NULL,id TEXT NOT NULL,day TEXT NOT NULL,saved_tokens INTEGER NOT NULL,PRIMARY KEY(account,id));
+ CREATE INDEX IF NOT EXISTS proxy_compression_request_day ON proxy_compression_request(day);
+ `); err != nil {
 		h.db.Close()
 		return nil, err
 	}
@@ -302,7 +306,10 @@ type historyWriter struct {
 
 func (w *historyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func historyRejectBeforeAuthorization(w http.ResponseWriter, message string, status int) {
-	if writer, ok := w.(*historyWriter); ok {
+	switch writer := w.(type) {
+	case *historyWriter:
+		writer.noAuthorization = true
+	case *failoverCapture:
 		writer.noAuthorization = true
 	}
 	http.Error(w, message, status)
@@ -334,9 +341,18 @@ func (w *historyWriter) Write(data []byte) (int, error) {
 }
 func (h *chatHistory) capture(next http.Handler, account, keyID string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || !historyInferencePath(r.URL.Path) {
+		gemini, _ := peernet.ParseGeminiRequest(r.Method, r.URL)
+		protocol := r.URL.Path
+		if r.Method != "POST" || (!gemini.IsInference() && !historyInferencePath(protocol) && protocol != peernet.MusicPath && protocol != peernet.VideoPath) {
 			next.ServeHTTP(w, r)
 			return
+		}
+		if r.URL.Path == peernet.VideoPath && h.manager != nil {
+			off, err := h.manager.accountRecordingDisabled(account)
+			if err != nil || off || !h.manager.enabled(account) {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 		raw, err := readInferenceBody(r)
 		if err != nil {
@@ -347,6 +363,15 @@ func (h *chatHistory) capture(next http.Handler, account, keyID string) http.Han
 		if captureErr != nil {
 			next.ServeHTTP(w, r)
 			return
+		}
+		if gemini.IsInference() {
+			protocol = peernet.GeminiModelsPath
+			peernet.RedactGeminiHistory(request, &attachments)
+			captured, captureErr = json.Marshal(request)
+			if captureErr != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 		conversationID := r.Header.Get("X-Newnoa-Conversation-Id")
 		if len(r.Header.Values("X-Newnoa-Conversation-Id")) > 1 {
@@ -427,11 +452,17 @@ func (h *chatHistory) capture(next http.Handler, account, keyID string) http.Han
 			return
 		}
 		// Share the frozen conversation policy with Go Server cloud capture.
+		if conversationID == "" {
+			r = r.WithContext(context.WithValue(r.Context(), generatedHistoryConversation{}, true))
+		}
 		r.Header.Set("X-Newnoa-Conversation-Id", key)
 		if mode == "cloud" {
 			r.Header.Set("X-Newnoa-History-Capture", "core")
 		}
 		model, _ := request["model"].(string)
+		if gemini.IsInference() {
+			model = gemini.Model
+		}
 		agent := r.Header.Get("X-Newnoa-Agent")
 		if agent == "" {
 			agent = r.UserAgent()
@@ -455,12 +486,16 @@ func (h *chatHistory) capture(next http.Handler, account, keyID string) http.Han
 			if requestTruncated {
 				raw = raw[:modelTestRequestLimit]
 			}
-			value := map[string]any{"id": uuid.NewString(), "storageId": policy.ID, "storageMode": mode, "createdAt": started.UTC().Format("2006-01-02T15:04:05.000000000Z"), "finishedAt": time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"), "durationMs": time.Since(started).Milliseconds(), "model": model, "agent": agent, "keyId": keyID, "protocol": r.URL.Path, "request": strings.ReplaceAll(strings.ToValidUTF8(string(raw), "?"), "\x00", "?"), "response": strings.ReplaceAll(strings.ToValidUTF8(writer.body.String(), "?"), "\x00", "?"), "requestTruncated": requestTruncated, "responseTruncated": writer.truncated, "httpStatus": writer.status, "interrupted": !completed || writer.writeFailed || r.Context().Err() != nil, "contentType": writer.Header().Get("Content-Type"), "transportPath": writer.Header().Get("X-Newnoa-Path"), "requestId": writer.Header().Get("X-Newnoa-Request")}
+			response := writer.body.String()
+			if gemini.IsInference() {
+				response = peernet.GeminiHistoryResponse(response)
+			}
+			value := map[string]any{"id": uuid.NewString(), "storageId": policy.ID, "storageMode": mode, "createdAt": started.UTC().Format("2006-01-02T15:04:05.000000000Z"), "finishedAt": time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"), "durationMs": time.Since(started).Milliseconds(), "model": model, "agent": agent, "keyId": keyID, "protocol": protocol, "request": strings.ReplaceAll(strings.ToValidUTF8(string(raw), "?"), "\x00", "?"), "response": strings.ReplaceAll(strings.ToValidUTF8(response, "?"), "\x00", "?"), "requestTruncated": requestTruncated, "responseTruncated": writer.truncated, "httpStatus": writer.status, "interrupted": !completed || writer.writeFailed || r.Context().Err() != nil, "contentType": writer.Header().Get("Content-Type"), "transportPath": writer.Header().Get("X-Newnoa-Path"), "requestId": writer.Header().Get("X-Newnoa-Request")}
 			for key, field := range peernet.CallMetadata(r, request) {
 				value[key] = field
 			}
 			capture := newUsageCapture(strings.Contains(historyText(value["contentType"]), "text/event-stream"))
-			capture.protocol = r.URL.Path
+			capture.protocol = protocol
 			capture.feed(writer.body.Bytes())
 			var output *int64
 			if !writer.truncated {
@@ -472,6 +507,9 @@ func (h *chatHistory) capture(next http.Handler, account, keyID string) http.Han
 			}
 			if category := writer.Header().Get("X-Newnoa-Model-Category"); category == "text" || category == "image" {
 				value["modelCategory"] = category
+			}
+			if r.URL.Path == peernet.VideoPath {
+				value["modelCategory"], value["modelType"] = "video", "video"
 			}
 			if len(attachments) > 0 {
 				value["attachments"] = attachments
@@ -778,7 +816,8 @@ func (c *core) legacyHistoryCommand(method string, raw json.RawMessage) (any, er
 func (c *core) recordInference(next http.Handler) http.Handler {
 	return c.updateGuard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Resolve each caller account, then use the server policy pinned at conversation start.
-		if r.Method != "POST" || !historyInferencePath(r.URL.Path) {
+		gemini, _ := peernet.ParseGeminiRequest(r.Method, r.URL)
+		if r.Method != "POST" || (!gemini.IsInference() && !historyInferencePath(r.URL.Path) && r.URL.Path != peernet.MusicPath && r.URL.Path != peernet.VideoPath) {
 			next.ServeHTTP(w, r)
 			return
 		}

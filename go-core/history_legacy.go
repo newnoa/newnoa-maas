@@ -99,7 +99,7 @@ func (s *legacyHistoryRepository) CandidateStates(context.Context, string, strin
 }
 
 func (s *legacyHistoryRepository) Query(ctx context.Context, viewer string, q historyQuery) (historyQueryResult, error) {
-	if q.ModelCategory == "text" || q.ModelCategory == "image" || q.ModelCategory == "audio" {
+	if q.ModelCategory == "text" || q.ModelCategory == "image" || q.ModelCategory == "audio" || q.ModelCategory == "music" || q.ModelCategory == "asr" {
 		leaf := *s.sqlHistoryRepository
 		leaf.table = "nn_history_" + historyStorageLeaf(q.ModelCategory) + "_records"
 		return leaf.Query(ctx, viewer, q)
@@ -107,7 +107,7 @@ func (s *legacyHistoryRepository) Query(ctx context.Context, viewer string, q hi
 	return s.sqlHistoryRepository.Query(ctx, viewer, q)
 }
 func (s *legacyHistoryRepository) Filters(ctx context.Context, viewer string, q historyFilterQuery) (historyFilterResult, error) {
-	if q.ModelCategory == "text" || q.ModelCategory == "image" || q.ModelCategory == "audio" {
+	if q.ModelCategory == "text" || q.ModelCategory == "image" || q.ModelCategory == "audio" || q.ModelCategory == "music" || q.ModelCategory == "asr" {
 		leaf := *s.sqlHistoryRepository
 		leaf.table = "nn_history_" + historyStorageLeaf(q.ModelCategory) + "_records"
 		return leaf.Filters(ctx, viewer, q)

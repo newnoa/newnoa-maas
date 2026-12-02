@@ -13,11 +13,34 @@ import (
 	"time"
 )
 
-func remoteModelFixture(t *testing.T, expires string) (*core, *remoteManager, *remoteSession, *remoteTestProvider, remotePayload, <-chan struct{}, *int) {
+func TestRemoteModelNameNeverUsesAnUnrelatedOrBlankCatalogName(t *testing.T) {
+	const selectedKey = "11111111-1111-4111-8111-111111111111"
+	const selectedModel = "22222222-2222-4222-8222-222222222222"
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/me/model-tests/keys" ||
+			r.URL.Query().Get("keyId") != selectedKey || r.URL.Query().Get("modelId") != selectedModel ||
+			r.URL.Query().Get("activeOnly") != "true" {
+			t.Error("model display did not request the selected active pair")
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"id": "other", "models": []map[string]string{{"id": selectedModel, "name": "unrelated"}}},
+			{"id": selectedKey, "models": []map[string]string{{"id": selectedModel, "name": "  "}}},
+		})
+	}))
+	defer api.Close()
+	c := &core{control: api.URL}
+	selected := remotePayload{KeyID: selectedKey, ModelID: selectedModel}
+	if got := c.remoteModelDisplayName(context.Background(), "fixture-session", selected); got != "已选模型" {
+		t.Fatalf("model display used %q instead of the fallback", got)
+	}
+}
+
+func remoteModelFixture(t *testing.T, expires string, executors ...string) (*core, *remoteManager, *remoteSession, *remoteTestProvider, remotePayload, <-chan struct{}, *int) {
 	t.Helper()
 	const owner = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const key = "11111111-1111-4111-8111-111111111111"
 	const model = "22222222-2222-4222-8222-222222222222"
+	const oldModel = "33333333-3333-4333-8333-333333333333"
 	const secret = "nn_selected_authorized_key_123456789"
 	authorized := make(chan struct{})
 	var once sync.Once
@@ -28,7 +51,15 @@ func remoteModelFixture(t *testing.T, expires string) (*core, *remoteManager, *r
 		case "/api/v1/me/remote-hosts":
 			json.NewEncoder(w).Encode([]any{})
 		case "/api/v1/me/api-keys":
-			json.NewEncoder(w).Encode([]any{map[string]any{"id": key, "prefix": "nn_selec", "expires_at": expires, "paused": false, "deploymentIds": []string{model}}})
+			json.NewEncoder(w).Encode([]any{map[string]any{"id": key, "prefix": "nn_selec", "expires_at": expires, "paused": false, "deploymentIds": []string{model, oldModel}}})
+		case "/api/v1/me/model-tests/keys":
+			if r.URL.Query().Get("keyId") != key || r.URL.Query().Get("modelId") != model {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			json.NewEncoder(w).Encode([]any{map[string]any{"id": key, "models": []any{map[string]string{"id": model, "name": "Selected model"}}}})
+		case "/api/v1/deployments/catalog/" + model:
+			json.NewEncoder(w).Encode(map[string]any{"id": model, "contextLength": 131072})
 		case "/api/v1/me/api-keys/" + key + "/copy-secret":
 			json.NewEncoder(w).Encode(map[string]string{"secret": secret})
 			once.Do(func() { close(authorized) })
@@ -41,7 +72,14 @@ func remoteModelFixture(t *testing.T, expires string) (*core, *remoteManager, *r
 	c.control = api.URL
 	c.server = &http.Server{}
 	t.Setenv("CODEX_HOME", "")
-	pr, e := c.previewWithAPIKey("codex", model, secret, model)
+	agent, initial := "codex", model
+	if len(executors) > 0 {
+		agent, initial = executors[0], oldModel
+	}
+	pr, e := c.previewWithAPIKey(agent, initial, secret, initial)
+	if agent == "opencode" {
+		pr, e = c.previewManagedProvider(agent, owner, key, secret, "add", []providerModel{{initial, initial}})
+	}
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -53,11 +91,11 @@ func remoteModelFixture(t *testing.T, expires string) (*core, *remoteManager, *r
 		t.Fatal(err)
 	}
 	m.session = "account-session"
-	target := &remoteSession{ID: "session", Agent: "codex", Cwd: c.home, NativeID: "native-session"}
+	target := &remoteSession{ID: "session", Agent: agent, Cwd: c.home, NativeID: "native-session", Capabilities: map[string]bool{"resume": true}}
 	provider := &remoteTestProvider{}
 	m.sessions[target.ID] = target
 	m.providers[target.ID] = provider
-	m.executors["codex"] = &remoteExecutor{Agent: "codex", Authorized: true}
+	m.executors[agent] = &remoteExecutor{Agent: agent, Supported: true, Authorized: true, Capabilities: map[string]bool{"resume": true}}
 	starts := new(int)
 	m.start = func(context.Context, string, string, string, func(remoteProviderEvent)) (remoteProvider, error) {
 		*starts++

@@ -8,6 +8,7 @@ import (
 	"mime"
 	"strings"
 
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 	"github.com/newnoa/newnoa-maas/go-server/network/metering"
 )
 
@@ -16,6 +17,8 @@ type hostedMeter struct {
 	imageMetadata map[string]any
 	imageRequest  []byte
 	text          *metering.Meter
+	native        *peernet.GeminiEvidence
+	nativeEvents  hostedSSEFilter
 	usage         *usageCapture
 	plain         bool
 	observed      bool
@@ -33,6 +36,9 @@ func newHostedMeter(model, protocol string, request []byte) (*hostedMeter, error
 		m.imageMetadata = metering.ObserveImagePayload(protocol, request, nil)
 	}
 	switch protocol {
+	case peernet.GeminiModelsPath:
+		m.native = new(peernet.GeminiEvidence)
+		m.nativeEvents = hostedSSEFilter{protocol: protocol, observe: m.observeNative}
 	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/audio/transcriptions":
 		// Multipart media bytes are never interpreted as text prompt tokens.
 		if protocol == "/v1/audio/transcriptions" {
@@ -60,6 +66,13 @@ func (m *hostedMeter) feed(raw []byte) ([]byte, error) {
 	if m.text != nil {
 		return m.text.Feed(raw)
 	}
+	if m.native != nil && m.usage.stream {
+		ready := m.nativeEvents.feed(raw)
+		if m.nativeEvents.failed {
+			return nil, metering.ErrProtocol
+		}
+		return ready, nil
+	}
 	if m.plain {
 		m.observed = m.observed || len(raw) > 0
 		return raw, nil
@@ -81,6 +94,23 @@ func (m *hostedMeter) finish() ([]byte, error) {
 		return nil, nil
 	}
 	raw := m.usage.pending
+	if m.native != nil {
+		if m.usage.stream {
+			if len(m.nativeEvents.pending) != 0 || !m.native.Terminal {
+				return nil, metering.ErrTruncated
+			}
+			m.terminal = true
+			return nil, nil
+		}
+		if err := m.observeNative(bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("\xef\xbb\xbf"))); err != nil {
+			return nil, err
+		}
+		if !m.native.Terminal {
+			return nil, metering.ErrTruncated
+		}
+		m.terminal = true
+		return raw, nil
+	}
 	if !json.Valid(raw) {
 		return nil, errors.New("hosted observation invalid")
 	}
@@ -96,11 +126,28 @@ func (m *hostedMeter) finish() ([]byte, error) {
 	return raw, nil
 }
 
+func (m *hostedMeter) observeNative(raw []byte) error {
+	next := *m.native
+	if err := next.Observe(raw); err != nil {
+		return err
+	}
+	*m.native = next
+	m.observed = true
+	return nil
+}
+
 func (m *hostedMeter) snapshot() metering.Snapshot {
 	if m.text != nil {
 		return m.text.Snapshot()
 	}
 	s := metering.Snapshot{Estimator: "reported-only-v1", Encoding: "unavailable", ResponseStarted: m.observed}
+	if m.native != nil {
+		if m.native.Input != nil || m.native.Output != nil || m.native.Cached != nil {
+			s.Reported = &metering.Usage{InputTokens: m.native.Input, OutputTokens: m.native.Output, CachedInputTokens: m.native.Cached}
+			s.TerminalUsage = m.terminal
+		}
+		return s
+	}
 	u := m.usage.report
 	s.ImageUsage = u.ImageUsage
 	if m.imageMetadata != nil {

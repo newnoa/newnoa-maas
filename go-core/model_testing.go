@@ -53,9 +53,10 @@ type modelTestInput struct {
 	ConversationID       string `json:"conversationId"`
 	RequestID            string `json:"requestId,omitempty"`
 	Audio                *struct {
-		Data     string `json:"data"`
-		Filename string `json:"filename"`
-		MIMEType string `json:"mimeType"`
+		Data            string `json:"data"`
+		Filename        string `json:"filename"`
+		MIMEType        string `json:"mimeType"`
+		SaveForPlayback bool   `json:"saveForPlayback,omitempty"`
 	} `json:"audio,omitempty"`
 	Language *string `json:"language,omitempty"`
 	Prompt   *string `json:"prompt,omitempty"`
@@ -422,6 +423,9 @@ func (c *core) modelTestHandler() (http.Handler, error) {
 			header := make(textproto.MIMEHeader)
 			header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": "file", "filename": input.Audio.Filename}))
 			header.Set("Content-Type", input.Audio.MIMEType)
+			if input.Audio.SaveForPlayback {
+				header.Set("X-Newnoa-Save-ASR-Audio", "1")
+			}
 			part, _ := form.CreatePart(header)
 			decoded, _ := base64.StdEncoding.DecodeString(input.Audio.Data)
 			part.Write(decoded)

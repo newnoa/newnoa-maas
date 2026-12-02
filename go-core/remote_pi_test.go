@@ -57,7 +57,7 @@ func TestRemotePiProtocolAuthorizationAndTurns(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := waitRemoteAuthorization(t, m, "pi-agent")
-	if !a.Authorized || a.Capabilities["modelChange"] || a.Capabilities["approvals"] {
+	if !a.Authorized || !a.Capabilities["modelChange"] || a.Capabilities["approvals"] {
 		t.Fatalf("unexpected authorization result: %+v", a)
 	}
 	create := remoteEnvelope("pi-create", "session.create", "", map[string]any{"agent": "pi-agent", "cwd": m.home})

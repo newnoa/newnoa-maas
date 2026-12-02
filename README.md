@@ -15,7 +15,7 @@
 <p align="center"><strong>模型即服务</strong></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.4.7--beta-blue?style=flat" alt="version v0.4.7-beta">
+  <img src="https://img.shields.io/badge/version-v0.5.9--beta-blue?style=flat" alt="version v0.5.9-beta">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-999999?style=flat" alt="platform Windows | macOS | Linux">
   <img src="https://img.shields.io/badge/built%20with-Electron-orange?style=flat" alt="built with Electron">
 </p>
@@ -214,7 +214,18 @@ NewNoa 结合 FRP 中继与基于 EasyTier 的 STUN / NAT 穿透能力，通过 
 
 也可直接访问 [官网工作台](https://newnoa.ai/login)，使用同样的版本选择、默认值和账号。官网无需安装客户端；发布模型、本地代理等本机能力仍使用桌面客户端。
 
-[前往 Releases 下载统一客户端](https://github.com/newnoa/newnoa-maas/releases)
+[v0.5.9-beta 发布说明](https://github.com/newnoa/newnoa-maas/releases/tag/v0.5.9)
+
+| 平台 | 下载 |
+| --- | --- |
+| macOS Apple Silicon | [DMG](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-arm64.dmg) · [ZIP](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-arm64.zip) · [tar.gz](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-arm64.tar.gz) |
+| macOS Intel | [DMG](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-x64.dmg) · [ZIP](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-x64.zip) · [tar.gz](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-macos-x64.tar.gz) |
+| Windows x64 | [EXE](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-windows-x64.exe) |
+| Windows ARM64 | [EXE](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-windows-arm64.exe) |
+| Linux x64 | [DEB](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-linux-amd64.deb) · [RPM](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-linux-x86_64.rpm) · [AppImage](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/newnoa-0.5.9-linux-x86_64.AppImage) |
+| Android | [手机 APK](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/NewNoa-0.5.9-android-phone.apk) · [平板 APK](https://github.com/newnoa/newnoa-maas/releases/download/v0.5.9/NewNoa-0.5.9-android-tablet.apk) |
+
+macOS DMG 可在[官网下载](https://newnoa.ai/#downloads)。
 
 ### 服务模式 · Docker
 
@@ -225,7 +236,7 @@ docker run -d \
   -p 6060:6060 \
   -p 18222:18222 \
   -v /yourpath:/data \
-  newnoa/newnoa-maas:latest
+  newnoa/newnoa-maas:v0.5.9
 ```
 
 启动后，在浏览器打开 **`http://localhost:6060`**；从其他设备访问时，将 `localhost` 替换为 Docker 宿主机的局域网 IP。

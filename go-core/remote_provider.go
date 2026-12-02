@@ -150,6 +150,8 @@ func remoteProviderBinary(agent string) string {
 		return "pi"
 	case "hermes-agent":
 		return "hermes"
+	case grokAgent:
+		return "grok"
 	default:
 		return agent
 	}
@@ -169,6 +171,10 @@ func (c remoteCommand) args(args ...string) []string {
 
 func remoteExecutorCommand(agent string) (remoteCommand, error) {
 	path, err := exec.LookPath(agent)
+	if agent == "grok" {
+		home, _ := os.UserHomeDir()
+		path, err = grokExecutable(home)
+	}
 	if err != nil {
 		return remoteCommand{}, err
 	}
@@ -246,6 +252,12 @@ func remoteProviderDetailsContext(parent context.Context, agent string) (remoteP
 		}
 		return remoteProviderInfo{Agent: requestedAgent, command: command, Version: version, Capabilities: map[string]bool{"create": true, "resume": true, "send": true, "interrupt": true}}, nil
 	}
+	if agent == "grok" {
+		if !remoteGrokPlatform() || !allowedGrokRemoteVersion(version) {
+			return remoteProviderInfo{}, errors.New("Grok Build remote requires validated version 1.0.92")
+		}
+		return remoteProviderInfo{Agent: requestedAgent, command: command, Version: version, Capabilities: map[string]bool{"create": true, "resume": true, "send": true, "interrupt": true, "actualModel": true}}, nil
+	}
 	if agent == "opencode" {
 		if !remoteOpenCodePlatform() || version != "1.19.6" {
 			return remoteProviderInfo{}, errors.New("OpenCode remote requires validated 1.19.6 on Linux, macOS or Windows")
@@ -307,6 +319,9 @@ func launchRemoteProvider(ctx context.Context, agent, cwd, nativeID string, emit
 	binary := command.path
 	if agent == "hermes" {
 		return startRemoteHermes(ctx, cwd, nativeID, emit, binary, probe)
+	}
+	if agent == "grok" {
+		return startRemoteGrok(ctx, cwd, nativeID, emit, binary, probe)
 	}
 	if agent == "opencode" {
 		return startRemoteOpenCode(ctx, cwd, nativeID, emit, binary, probe)
@@ -624,6 +639,9 @@ func startRemoteProviderCommand(ctx context.Context, agent, cwd, nativeID string
 		p.nativeID = r.Thread.ID
 		p.mu.Unlock()
 	} else if remoteACPAgent(agent) {
+		if agent == "grok" {
+			p.siteModel = site.Alias
+		}
 		if err = p.initializeACP(ctx, cwd, nativeID); err != nil {
 			return fail(err)
 		}
@@ -1439,9 +1457,9 @@ func remoteCodexPaymentFailure(value any) bool {
 
 func logRemoteProbeFailure(agent, kind string) {
 	switch agent {
-	case "codex", "claude", "openclaw", "hermes", "pi", "opencode":
-	case "claude-cli":
-		agent = "claude"
+	case "codex", "claude", "openclaw", "hermes", "pi", "opencode", "grok":
+	case "claude-cli", grokAgent:
+		agent = remoteProviderBinary(agent)
 	default:
 		agent = "other"
 	}
@@ -1509,6 +1527,11 @@ func probeRemoteProvider(ctx context.Context, agent, cwd string) (info remotePro
 	}, info.command, true)
 	if err != nil {
 		return info, err
+	}
+	if agent == "grok" {
+		// Launch already verified ACP initialization and creation of a native session.
+		// This executor's managed key is reserved for explicit conversation turns.
+		return info, p.Close()
 	}
 	defer p.Close()
 	stopLaunch()

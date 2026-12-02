@@ -10,29 +10,35 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 )
 
+const speedCheckPath = "/v1/newnoa/model-speed"
+
 type modelCheck struct {
-	NodeID     string `json:"nodeId"`
-	OwnerID    string `json:"ownerId"`
-	Epoch      int64  `json:"epoch"`
-	ProbeRoute string `json:"probeRoute"`
-	Path       string `json:"inferencePath"`
-	ID         string `json:"id"`
-	Kind       string `json:"kind"`
-	Endpoint   string `json:"endpoint"`
-	Model      string `json:"model"`
-	Credential string `json:"credential"`
+	NodeID       string `json:"nodeId"`
+	OwnerID      string `json:"ownerId"`
+	Epoch        int64  `json:"epoch"`
+	ProbeRoute   string `json:"probeRoute"`
+	Path         string `json:"inferencePath"`
+	ID           string `json:"id"`
+	Kind         string `json:"kind"`
+	Endpoint     string `json:"endpoint"`
+	Model        string `json:"model"`
+	Credential   string `json:"credential"`
+	SpeedContext int64  `json:"speedContext"`
 }
 type modelMeasurement struct {
+	DecodeTokensPerSecond     float64 `json:"decodeTokensPerSecond,omitempty"`
 	EndpointPingMs            float64 `json:"endpointPingMs,omitempty"`
 	EndpointPingStatus        string  `json:"endpointPingStatus,omitempty"`
 	EndpointPingError         string  `json:"endpointPingError,omitempty"`
@@ -54,7 +60,8 @@ func modelCheckURL(endpoint, path string) (string, error) {
 		return "", fmt.Errorf("invalid model endpoint")
 	}
 	base := strings.TrimRight(u.Path, "/")
-	for _, suffix := range []string{"/chat/completions", "/responses", "/messages", "/embeddings", "/rerank", "/audio/transcriptions", "/systemone", "/images/generations"} {
+	base = strings.TrimSuffix(strings.TrimSuffix(base, peernet.GeminiModelsPath), "/v1beta")
+	for _, suffix := range []string{"/chat/completions", "/responses", "/messages", "/embeddings", "/rerank", "/audio/transcriptions", "/systemone", "/images/generations", "/videos", "/music/generations"} {
 		base = strings.TrimSuffix(base, suffix)
 	}
 	if !strings.HasSuffix(base, "/v1") {
@@ -114,8 +121,22 @@ func (g *gateway) pingModelEndpoint(parent context.Context, endpoint string, pin
 }
 func (g *gateway) checkModel(parent context.Context, job modelCheck) modelMeasurement {
 	result := modelMeasurement{Status: "failed", Error: "Model probe could not be completed"}
+	if job.Path == peernet.VideoPath || job.Path == peernet.MusicPath {
+		switch job.Kind {
+		case "publication", "health":
+			job.Kind = "health" // Async media publication checks the catalog without submitting a paid task.
+		case "latency":
+		default:
+			result.Error = "Unsupported media check"
+			return result
+		}
+	}
 	if job.Path == "/v1/images/generations" && job.Kind == "benchmark" {
 		result.Error = "Image benchmark is not supported"
+		return result
+	}
+	if job.Path == peernet.GeminiModelsPath && job.Kind == "benchmark" {
+		result.Error = "Native Gemini benchmark is not supported"
 		return result
 	}
 	timeout := 10 * time.Second
@@ -125,11 +146,19 @@ func (g *gateway) checkModel(parent context.Context, job modelCheck) modelMeasur
 	if job.Kind == "benchmark" {
 		timeout = 90 * time.Second
 	}
+	if job.Kind == "speed" {
+		if job.NodeID == "" || job.Path != speedCheckPath || job.SpeedContext < 4096 || job.SpeedContext > 2000000 {
+			result.Error = "Local model benchmark scope unavailable"
+			return result
+		}
+		timeout = maxExecutionTimeout
+	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	path := "/models"
 	method := http.MethodGet
 	var payload []byte
+	var nativeTarget *url.URL
 	contentType := "application/json"
 	if job.Kind == "publication" {
 		if job.Path == "" {
@@ -138,23 +167,43 @@ func (g *gateway) checkModel(parent context.Context, job modelCheck) modelMeasur
 		path = strings.TrimPrefix(job.Path, "/v1")
 		method = http.MethodPost
 		contentType, payload = modelHealthBody(job)
+		if job.Path == peernet.GeminiModelsPath {
+			var ok bool
+			nativeTarget, ok = peernet.GeminiGenerateTarget(job.Model, false)
+			if !ok {
+				result.Error = "Protocol probe model identifier is invalid"
+				return result
+			}
+		}
 	}
 	if job.Kind == "benchmark" {
 		path = "/chat/completions"
 		method = http.MethodPost
 		payload, _ = json.Marshal(map[string]any{"model": job.Model, "messages": []map[string]string{{"role": "user", "content": "Benchmark " + job.ID + ": read the following context and produce a short paragraph describing it. " + strings.Repeat("the ", 4096)}}, "max_tokens": 128, "stream": true, "stream_options": map[string]bool{"include_usage": true}, "temperature": 0})
 	}
+	if job.Kind == "speed" {
+		path = strings.TrimPrefix(speedCheckPath, "/v1")
+		method = http.MethodPost
+		payload, _ = json.Marshal(map[string]any{"model": job.Model, "contextTokens": job.SpeedContext})
+		ctx = context.WithValue(ctx, executionContextKey{}, true)
+	}
 	node := job.NodeID != "" || job.ProbeRoute != ""
 	var endpoint string
 	var err error
 	client := g.egress
+	wirePath, permitPath := "/v1"+path, "/v1"+path
+	if nativeTarget != nil {
+		wirePath, permitPath = nativeTarget.Path, peernet.GeminiModelsPath
+	}
 	if node {
 		if !g.ownsNode(job.OwnerID) {
 			result.Error = "Provider node is bound to another Go Server or its binding is unavailable"
 			return result
 		}
-		endpoint, err = modelProbeURL(job, "/v1"+path)
+		endpoint, err = modelProbeURL(job, wirePath)
 		client = g.owner
+	} else if nativeTarget != nil {
+		endpoint, err = peernet.GeminiUpstreamURL(job.Endpoint, nativeTarget)
 	} else {
 		endpoint, err = modelCheckURL(job.Endpoint, path)
 	}
@@ -173,8 +222,13 @@ func (g *gateway) checkModel(parent context.Context, job modelCheck) modelMeasur
 	if err != nil {
 		return result
 	}
-	if !node && job.Credential != "" && (job.Kind == "health" || job.Path != "/v1/messages") {
-		request.Header.Set("Authorization", "Bearer "+job.Credential)
+	if !node && job.Credential != "" {
+		switch {
+		case nativeTarget != nil:
+			request.Header.Set("X-Goog-Api-Key", job.Credential)
+		case job.Kind == "health" || job.Path != "/v1/messages":
+			request.Header.Set("Authorization", "Bearer "+job.Credential)
+		}
 	}
 	request.Header.Set("Content-Type", contentType)
 	if job.Path == "/v1/messages" && job.Kind != "health" {
@@ -192,12 +246,12 @@ func (g *gateway) checkModel(parent context.Context, job modelCheck) modelMeasur
 		var approval struct {
 			Permit string `json:"permit"`
 		}
-		binding := probeBodyDigest(method, "/v1"+path, contentType, payload)
+		binding := probeBodyDigest(method, wirePath, contentType, payload)
 		prepare, prefix := "/model-checks/", "probe_"
 		if job.Kind == "publication" {
 			prepare, prefix = "/publication-checks/", "pubprobe_"
 		}
-		if g.control(ctx, prepare+job.ID+"/prepare", map[string]any{"gatewayId": g.id, "bodyDigest": binding, "httpMethod": method, "inferencePath": "/v1" + path}, &approval) != nil || !strings.HasPrefix(approval.Permit, prefix) || len(approval.Permit) > 100 {
+		if g.control(ctx, prepare+job.ID+"/prepare", map[string]any{"gatewayId": g.id, "bodyDigest": binding, "httpMethod": method, "inferencePath": permitPath}, &approval) != nil || !strings.HasPrefix(approval.Permit, prefix) || len(approval.Permit) > 100 {
 			result.Error = "Provider probe permit unavailable"
 			return result
 		}
@@ -267,6 +321,13 @@ func (g *gateway) checkModel(parent context.Context, job modelCheck) modelMeasur
 			}
 		}
 		return result
+	}
+	if job.Kind == "speed" {
+		if response.Header.Get("X-Newnoa-Probe-Upstream") != "1" {
+			result.Error = "Local model benchmark did not reach its runtime"
+			return result
+		}
+		return parseSpeedMeasurement(response.Body, job.SpeedContext)
 	}
 	if job.Kind != "benchmark" {
 		if job.Kind == "publication" {
@@ -362,10 +423,24 @@ func (g *gateway) checkModel(parent context.Context, job modelCheck) modelMeasur
 	result.Error = ""
 	return result
 }
+func parseSpeedMeasurement(body io.Reader, window int64) modelMeasurement {
+	var value modelMeasurement
+	raw, err := io.ReadAll(io.LimitReader(body, 4097))
+	if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &value) != nil || value.InputTokens <= 0 || value.OutputTokens <= 1 || value.OutputTokens >= window || value.InputTokens != window-value.OutputTokens ||
+		value.DecodeTokensPerSecond <= 0 || math.IsInf(value.DecodeTokensPerSecond, 0) ||
+		value.PrefillTokensPerSecond <= 0 || math.IsInf(value.PrefillTokensPerSecond, 0) {
+		return modelMeasurement{Status: "failed", Error: "Local runtime did not return complete benchmark data"}
+	}
+	return modelMeasurement{Status: "succeeded", InputTokens: value.InputTokens, OutputTokens: value.OutputTokens,
+		DecodeTokensPerSecond: value.DecodeTokensPerSecond, PrefillTokensPerSecond: value.PrefillTokensPerSecond}
+}
+
 func (g *gateway) runModelChecks(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	slots := make(chan struct{}, 8)
+	const maxSpeedJobs = 2
+	var runningSpeed atomic.Int32
 	for {
 		for _, checkPath := range []string{"/publication-checks/", "/model-checks/"} {
 			available := cap(slots) - len(slots)
@@ -373,14 +448,25 @@ func (g *gateway) runModelChecks(ctx context.Context) {
 				break
 			}
 			var jobs []modelCheck
-			if g.control(ctx, checkPath+"claim", map[string]any{"gatewayId": g.id, "limit": available}, &jobs) == nil {
+			claim := map[string]any{"gatewayId": g.id, "limit": available}
+			if checkPath == "/model-checks/" {
+				claim["speedSlots"] = min(available, max(0, maxSpeedJobs-int(runningSpeed.Load())))
+			}
+			if g.control(ctx, checkPath+"claim", claim, &jobs) == nil {
 				for _, job := range jobs {
 					if len(slots) == cap(slots) {
 						break
 					}
 					slots <- struct{}{}
+					isSpeed := job.Kind == "speed"
+					if isSpeed {
+						runningSpeed.Add(1)
+					}
 					go func(job modelCheck, path string) {
 						defer func() { <-slots }()
+						if isSpeed {
+							defer runningSpeed.Add(-1)
+						}
 						measurement := g.checkModel(ctx, job)
 						raw, _ := json.Marshal(measurement)
 						var report map[string]any

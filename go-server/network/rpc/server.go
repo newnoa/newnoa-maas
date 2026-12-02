@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
@@ -54,10 +55,22 @@ func permitted(head Head) bool {
 	if head.Status != 0 || head.ContentLength < -1 || head.ContentLength > MaxBody || len(head.RawQuery) > 4096 || strings.ContainsAny(head.RawQuery, "\r\n#") {
 		return false
 	}
+	if gemini, ok := peernet.ParseGeminiRequest(head.Method, &url.URL{Path: head.Path, RawQuery: head.RawQuery}); ok {
+		return gemini.IsInference() || head.ContentLength == 0
+	}
+	if _, _, video := peernet.VideoTaskPath(head.Path); video {
+		return head.Method == http.MethodGet && head.RawQuery == "" && head.ContentLength == 0
+	}
+	if _, _, _, music := peernet.MusicTaskPath(head.Path, head.RawQuery); music {
+		return head.Method == http.MethodGet && head.ContentLength == 0
+	}
+	if head.Path == peernet.MusicPath {
+		return head.Method == http.MethodPost && head.RawQuery == ""
+	}
 	switch head.Path {
 	case "/ready", "/health", "/v1/models":
 		return head.Method == http.MethodGet
-	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/embeddings", "/v1/rerank", "/v1/audio/transcriptions", "/v1/systemone", "/v1/images/generations", "/v1/images/edits", "/private/target", "/private/dispatches":
+	case peernet.VideoPath, "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/embeddings", "/v1/rerank", "/v1/audio/transcriptions", "/v1/systemone", "/v1/images/generations", "/v1/images/edits", "/v1/phone/lan", "/v1/phone/lan/prepare", "/private/target", "/private/dispatches":
 		return head.Method == http.MethodPost
 	}
 	return false
@@ -87,20 +100,23 @@ func (b *bridge) Exchange(stream grpc.BidiStreamingServer[anypb.Any, anypb.Any])
 	}
 	received := make(chan error, 1)
 	go func() {
+		fail := func(code codes.Code, message string) {
+			// Publish validation failure before unblocking the HTTP handler.
+			received <- status.Error(code, message)
+			writer.CloseWithError(io.ErrUnexpectedEOF)
+		}
 		var total int64
 		for {
 			frame, err := stream.Recv()
 			if err != nil {
-				writer.CloseWithError(io.ErrUnexpectedEOF)
-				received <- status.Error(codes.InvalidArgument, "request ended without end frame")
+				fail(codes.InvalidArgument, "request ended without end frame")
 				return
 			}
 			switch frame.TypeUrl {
 			case Data:
 				total += int64(len(frame.Value))
 				if len(frame.Value) > MaxData || total > MaxBody || head.ContentLength >= 0 && total > head.ContentLength {
-					writer.CloseWithError(io.ErrUnexpectedEOF)
-					received <- status.Error(codes.ResourceExhausted, "request body exceeds limit")
+					fail(codes.ResourceExhausted, "request body exceeds limit")
 					return
 				}
 				if _, err = writer.Write(frame.Value); err != nil {
@@ -110,13 +126,11 @@ func (b *bridge) Exchange(stream grpc.BidiStreamingServer[anypb.Any, anypb.Any])
 			case RequestEnd:
 				trailers, err := ParseEnd(frame)
 				if err != nil || head.ContentLength >= 0 && total != head.ContentLength {
-					writer.CloseWithError(io.ErrUnexpectedEOF)
-					received <- status.Error(codes.InvalidArgument, "invalid request end")
+					fail(codes.InvalidArgument, "invalid request end")
 					return
 				}
 				if _, err = stream.Recv(); err != io.EOF {
-					writer.CloseWithError(io.ErrUnexpectedEOF)
-					received <- status.Error(codes.InvalidArgument, "frames after request end")
+					fail(codes.InvalidArgument, "frames after request end")
 					return
 				}
 				request.Trailer = trailers
@@ -124,8 +138,7 @@ func (b *bridge) Exchange(stream grpc.BidiStreamingServer[anypb.Any, anypb.Any])
 				received <- nil
 				return
 			default:
-				writer.CloseWithError(io.ErrUnexpectedEOF)
-				received <- status.Error(codes.InvalidArgument, "invalid request frame order")
+				fail(codes.InvalidArgument, "invalid request frame order")
 				return
 			}
 		}
@@ -167,6 +180,13 @@ func (b *bridge) Exchange(stream grpc.BidiStreamingServer[anypb.Any, anypb.Any])
 			}
 			received = nil
 		case err := <-finished:
+			select {
+			case receiveErr := <-received:
+				if receiveErr != nil {
+					return receiveErr
+				}
+			default:
+			}
 			return err
 		case <-response.deadlineExpired:
 			return writeDeadlineError()

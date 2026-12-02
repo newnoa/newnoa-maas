@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 	"github.com/newnoa/newnoa-maas/go-server/network/metering"
 	"io"
 	"log"
@@ -22,6 +23,7 @@ type usageReport struct {
 	FirstTokenMs       *int64               `json:"firstTokenMs,omitempty"`
 	OutputTps          *float64             `json:"outputTps,omitempty"`
 	Status             string               `json:"status,omitempty"`
+	FailoverRefusal    string               `json:"failoverRefusal,omitempty"`
 	TransportConfirmed bool                 `json:"transportConfirmed,omitempty"`
 	GatewayID          string               `json:"gatewayId"`
 	RequestID          string               `json:"requestId"`
@@ -42,6 +44,7 @@ type usageCapture struct {
 	overflow                                bool
 	invalid                                 bool
 	protocol                                string
+	gemini                                  peernet.GeminiEvidence
 }
 
 func newUsageCapture(stream bool) *usageCapture { return &usageCapture{stream: stream} }
@@ -62,6 +65,15 @@ func (c *usageCapture) invalidate() {
 }
 func (c *usageCapture) parse(raw []byte) {
 	raw = bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("\xef\xbb\xbf"))
+	if c.protocol == peernet.GeminiModelsPath {
+		if c.gemini.Observe(raw) != nil {
+			c.invalidate()
+			return
+		}
+		c.report.Input, c.report.Output, c.report.Cached = c.gemini.Input, c.gemini.Output, c.gemini.Cached
+		c.completed = c.gemini.Terminal
+		return
+	}
 	if bytes.Equal(raw, []byte("[DONE]")) {
 		if c.protocol == "/v1/audio/transcriptions" && c.completed {
 			return

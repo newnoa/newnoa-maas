@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -37,6 +39,54 @@ func TestRemoteModelRestoresSameNativeSessionAndReportsOnlyConfirmedModel(t *tes
 	resumed.emit(remoteProviderEvent{Type: "session", NativeID: target.NativeID, Model: "provider-confirmed"})
 	if target.Model != "provider-confirmed" {
 		t.Fatal("native actual model was not observed")
+	}
+}
+
+func TestRemoteModelPreservesEachVerifiedExecutorSession(t *testing.T) {
+	for _, agent := range []string{"codex", "claude-cli", "pi-agent", "opencode", "openclaw", "hermes-agent", grokAgent} {
+		t.Run(agent, func(t *testing.T) {
+			dir := t.TempDir()
+			binary := remoteProviderBinary(agent)
+			if runtime.GOOS == "windows" {
+				binary += ".exe"
+			}
+			// The provider launch is mocked, but the authorization fingerprint still resolves its executable.
+			if err := os.WriteFile(filepath.Join(dir, binary), []byte("executor fingerprint fixture"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+			c, m, target, _, selected, _, _ := remoteModelFixture(t, "", agent)
+			id, nativeID := target.ID, target.NativeID
+			target.Messages = []remoteMessage{{ID: "prior", Role: "user", Text: "keep context"}}
+			m.start = func(ctx context.Context, gotAgent, cwd, native string, _ func(remoteProviderEvent)) (remoteProvider, error) {
+				selection, _ := ctx.Value(remoteSiteLaunchKey{}).(remoteSiteLaunch)
+				if gotAgent != agent || cwd != target.Cwd || native != nativeID || selection.Model != selected.ModelID || selection.KeyID != selected.KeyID {
+					t.Errorf("wrong resume binding for %s", agent)
+				}
+				return &remoteTestProvider{}, nil
+			}
+			if err := c.changeRemoteModel(context.Background(), m, target, selected); err != nil {
+				t.Fatal(err)
+			}
+			if target.ID != id || target.NativeID != nativeID || len(target.Messages) != 1 ||
+				target.Messages[0].Text != "keep context" || target.ConfiguredModelID != selected.ModelID {
+				t.Fatal("switch discarded or replaced existing session")
+			}
+			if target.ConfiguredModel != "Selected model" {
+				t.Fatalf("expected display name, got %q", target.ConfiguredModel)
+			}
+			data, err := json.Marshal(m.snapshot()["sessions"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sessions []remoteSession
+			if err := json.Unmarshal(data, &sessions); err != nil {
+				t.Fatal(err)
+			}
+			if len(sessions) != 1 || !sessions[0].Capabilities["modelChange"] {
+				t.Fatal("an existing resumable session cannot select a model")
+			}
+		})
 	}
 }
 
@@ -202,5 +252,26 @@ func TestRemoteModelRestartsAnUnusedCodexDraftWithoutNativeHistory(t *testing.T)
 	}
 	if target.ID != sessionID || target.NativeID != "new-empty-draft" || target.State != "idle" {
 		t.Fatalf("draft did not recover under its existing mobile session ID: %+v", target)
+	}
+}
+
+func TestRemoteModelClosesProviderThatRestoresAnotherSession(t *testing.T) {
+	c, m, target, _, selected, _, _ := remoteModelFixture(t, "")
+	target.Messages = []remoteMessage{{ID: "existing-message", Role: "user", Text: "preserve context"}}
+	original := target.NativeID
+	replacement := &remoteTestProvider{}
+	m.start = func(_ context.Context, _, _, native string, emit func(remoteProviderEvent)) (remoteProvider, error) {
+		if native != original {
+			t.Errorf("resume requested %q, want %q", native, original)
+		}
+		emit(remoteProviderEvent{Type: "session", NativeID: "some-other-session", Model: "unconfirmed"})
+		return replacement, nil
+	}
+	if err := c.changeRemoteModel(context.Background(), m, target, selected); err == nil {
+		t.Fatal("remote model change attached a different native session")
+	}
+	if m.providers[target.ID] != nil || replacement.stops == 0 ||
+		target.NativeID != original || target.ConfiguredModelID == selected.ModelID || target.Model == "unconfirmed" {
+		t.Fatal("failed recovery exposed another session or committed an unconfirmed model")
 	}
 }

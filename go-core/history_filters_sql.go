@@ -152,7 +152,7 @@ func (s *sqlHistoryRepository) Filters(ctx context.Context, viewer string, q his
 	if q.ModelCategory != "" {
 		where += " AND model_category=?"
 		args = append(args, historyStorageLeaf(q.ModelCategory))
-		where += s.speechFilter(q.ModelCategory)
+		where += s.modelTypeFilter(q.ModelCategory)
 	}
 	if q.KeyID != "" {
 		where += " AND key_id=?"

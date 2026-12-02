@@ -138,7 +138,7 @@ type historyQuery struct {
 }
 
 func (q *historyQuery) validate() error {
-	if q.ModelCategory != "" && q.ModelCategory != "text" && q.ModelCategory != "image" && q.ModelCategory != "audio" {
+	if q.ModelCategory != "" && q.ModelCategory != "text" && q.ModelCategory != "image" && q.ModelCategory != "audio" && q.ModelCategory != "music" && q.ModelCategory != "asr" && q.ModelCategory != "video" {
 		return errors.New("invalid model category")
 	}
 	if q.Scope == "" {

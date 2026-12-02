@@ -276,7 +276,7 @@ func TestCodexReasoningRejectsUnsupportedValue(t *testing.T) {
 func TestClaudeDesktopNativeFilesAndRecovery(t *testing.T) {
 	c := newCore(t.TempDir(), "http://127.0.0.1:8091")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(c.home, ".config"))
-	pr, err := c.previewWithAPIKey("claude-desktop", "deployment-id", "nn_selected_key_1234567890", "claude-sonnet-newnoa")
+	pr, err := c.previewWithAPIKey("claude-desktop", "deployment-id", "nn_selected_key_1234567890")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestClaudeDesktopNativeFilesAndRecovery(t *testing.T) {
 		}
 	}
 	profile, _ := os.ReadFile(pr.Paths[2])
-	if !strings.Contains(string(profile), `"inferenceGatewayAuthScheme": "bearer"`) || !strings.Contains(string(profile), "claude-sonnet-newnoa") || strings.Contains(string(profile), "nn_selected_key_1234567890") || !strings.Contains(string(profile), managedAgentKey("nn_selected_key_1234567890")) {
+	if !strings.Contains(string(profile), `"inferenceGatewayAuthScheme": "bearer"`) || !strings.Contains(string(profile), "claude-sonnet-newnoa") || !strings.Contains(string(profile), `"modelDiscoveryEnabled": false`) || strings.Contains(string(profile), "nn_selected_key_1234567890") || !strings.Contains(string(profile), managedAgentKey("nn_selected_key_1234567890")) {
 		t.Fatal("wrong Desktop profile", string(profile))
 	}
 	pr, err = c.previewWithAPIKey("claude-desktop", "deployment-next", "nn_next_key_1234567890", "claude-sonnet-newnoa")

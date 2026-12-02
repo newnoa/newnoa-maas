@@ -1,11 +1,9 @@
 # Shared network source pin
 
-Canonical source: newnoa-maas-server/network.
-Repository: https://github.com/newnoa/newnoa-maas/tree/main/go-server
-Commit: e83fafc5671a60b1061a0ec1773a8b6c01398457
+Canonical source: `go-server/network` in the same public NEWNOA release.
 
-This is an exact checked-in snapshot for independent/private offline Core builds. Do not edit it here. Update the canonical Server/network module, run its unit/race/native tests, then sync this directory and revision together. It contains only bounded provider/consumer transport mechanics, with no API admission, ledger or disk outbox.
+Update the canonical module and run its tests before syncing this copy. The two source trees are byte-identical except for this note.
 
-Tree-SHA256: bcf4434bc52e3224a9adef266e338353358de3b0f1aef3900e63e143abdce04d
+Tree-SHA256: c574b9ec55c467a8a69952abd44175b8d6ff4891c41e33a5573e8bce0ead649d
 
-Snapshot status: exact committed Server network snapshot, including request body budgets and incremental streaming counts.
+The digest covers each relative path and its file contents, separated by NUL bytes, in path order.

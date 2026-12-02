@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"time"
 )
 
 func (m *historyManager) privatePath(name string) string {
@@ -38,11 +39,46 @@ func (m *historyManager) forAccount(account string) (*historyManager, error) {
 	if err != nil {
 		return nil, err
 	}
-	m.childrenMu.Lock()
-	m.children[account] = child
-	m.childrenMu.Unlock()
+	if err = m.publishAccount(child); err != nil {
+		child.store.Close()
+		return nil, err
+	}
 	return child, nil
 }
+
+func (m *historyManager) publishAccount(child *historyManager) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	child.mu.Lock()
+	defer child.mu.Unlock()
+	job := child.jobs[child.migration]
+	_, sqlStore := child.store.(*sqlHistoryRepository)
+	_, mongoStore := child.store.(*mongoHistoryRepository)
+	replay := (sqlStore || mongoStore) && (job == nil || job.State != "running")
+	for {
+		// Cold writers hold the read lock until their events are durable.
+		// Replay outside this lock so storage I/O cannot stall unrelated captures.
+		m.childrenMu.Lock()
+		var pending bool
+		if replay {
+			err := child.journal.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM history_pending WHERE viewer=?)", child.owner).Scan(&pending)
+			if err != nil {
+				m.childrenMu.Unlock()
+				return err
+			}
+		}
+		if !pending {
+			m.children[child.owner] = child
+			m.childrenMu.Unlock()
+			return nil
+		}
+		m.childrenMu.Unlock()
+		if err := child.drainPending(ctx); err != nil {
+			return err
+		}
+	}
+}
+
 func (m *historyManager) readyAccount(account string) *historyManager {
 	if !m.coordinator {
 		return m

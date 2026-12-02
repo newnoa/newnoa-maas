@@ -99,6 +99,9 @@ func (m *historyManager) maintain(ctx context.Context, now time.Time) error {
 		if _, err := m.journal.db.ExecContext(ctx, `DELETE FROM proxy_compression_daily WHERE day < ?`, now.In(compressionZone).AddDate(0, 0, -6).Format("2006-01-02")); err != nil {
 			return err
 		}
+		if _, err := m.journal.db.ExecContext(ctx, `DELETE FROM proxy_compression_request WHERE day < ?`, now.In(compressionZone).AddDate(0, 0, -6).Format("2006-01-02")); err != nil {
+			return err
+		}
 		m.mu.Lock()
 		busy := m.busy != ""
 		m.mu.Unlock()

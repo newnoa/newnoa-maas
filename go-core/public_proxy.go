@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 	"io"
 	"net"
 	"net/http"
@@ -106,9 +107,11 @@ func (c *core) publicProxyHandler(secret, internalToken string) (http.Handler, e
 	c.publicResources = &publicResourceSampler{}
 	c.publicResources.snapshot("")
 	c.publicSVGContext, c.publicSVGCancel = context.WithCancel(context.Background())
-	slots := make(chan struct{}, 128)
+	capacity := newPublicProxyCapacity()
 	var handler http.Handler
 	handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gemini, validGemini := peernet.ParseGeminiRequest(r.Method, r.URL)
+		geminiPath := strings.HasPrefix(r.URL.Path, "/v1beta/")
 		values := r.Header.Values("X-Newnoa-Public-Proxy")
 		if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte(secret)) != 1 {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -148,15 +151,26 @@ func (c *core) publicProxyHandler(secret, internalToken string) (http.Handler, e
 				return
 			}
 		}
-		if r.URL.RawQuery != "" || r.URL.ForceQuery || !((r.Method == http.MethodGet && r.URL.Path == "/v1/models") || (r.Method == http.MethodPost && historyInferencePath(r.URL.Path))) {
+		if geminiPath && (!validGemini || !gemini.IsInference() && r.ContentLength != 0) {
+			peernet.WriteGeminiError(w, http.StatusBadRequest, "Invalid Gemini request")
+			return
+		}
+		geminiCatalog := validGemini && !gemini.IsInference()
+		catalogRequest := r.Method == http.MethodGet && r.URL.Path == "/v1/models"
+		_, _, videoTask := peernet.VideoTaskPath(r.URL.Path)
+		_, _, _, musicTask := peernet.MusicTaskPath(r.URL.Path, r.URL.RawQuery)
+		mediaRead := (videoTask || musicTask) && r.Method == http.MethodGet && r.ContentLength == 0
+		mediaSubmit := (r.URL.Path == peernet.VideoPath || r.URL.Path == peernet.MusicPath) && r.Method == http.MethodPost
+		phoneLANPreparation := r.URL.Path == "/v1/phone/lan/prepare"
+		phoneLAN := r.Method == http.MethodPost && (r.URL.Path == "/v1/phone/lan" || phoneLANPreparation)
+		codexCatalog := catalogRequest && r.URL.RawQuery == codexCatalogQuery
+		if !validGemini && ((r.URL.RawQuery != "" && !codexCatalog && !musicTask) || r.URL.ForceQuery ||
+			!(catalogRequest || phoneLAN || mediaRead || mediaSubmit || (r.Method == http.MethodPost && historyInferencePath(r.URL.Path)))) {
 			http.NotFound(w, r)
 			return
 		}
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
-		default:
-			http.Error(w, "public proxy is busy", http.StatusTooManyRequests)
+		if r.URL.Path == peernet.MusicPath && (len(r.Header.Values("Idempotency-Key")) != 1 || strings.TrimSpace(r.Header.Get("Idempotency-Key")) == "" || len(r.Header.Get("Idempotency-Key")) > 128) {
+			http.Error(w, "One Idempotency-Key is required", http.StatusBadRequest)
 			return
 		}
 		ctx, cancel := context.WithCancel(r.Context())
@@ -185,8 +199,47 @@ func (c *core) publicProxyHandler(secret, internalToken string) (http.Handler, e
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if catalogRequest || geminiCatalog || mediaRead {
+			release, _ := capacity.tryAcquire("", 0, false)
+			if release == nil {
+				http.Error(w, "public proxy is busy", http.StatusTooManyRequests)
+				return
+			}
+			defer release()
+		}
 		w.Header().Set("Cache-Control", "no-store")
-		if r.Method == http.MethodGet {
+		if geminiCatalog {
+			var models []peernet.GeminiCatalogModel
+			params := map[string]any{"secret": bearer, "ingressProtocol": peernet.GeminiModelsPath}
+			if callerSession != "" {
+				params["session"] = callerSession
+			}
+			if err := c.publicControl(ctx, "/models", params, &models); err != nil {
+				var rejected *publicControlHTTPError
+				status := http.StatusBadGateway
+				if errors.As(err, &rejected) && (rejected.status == http.StatusUnauthorized || rejected.status == http.StatusForbidden) {
+					status = rejected.status
+				}
+				peernet.WriteGeminiError(w, status, http.StatusText(status))
+				return
+			}
+			peernet.WriteGeminiCatalog(w, gemini, models)
+			return
+		}
+		if mediaRead {
+			if callerSession != "" {
+				out.Header.Set("Authorization", "Bearer "+callerSession)
+				out.Header.Set("X-Api-Key", bearer)
+			} else {
+				out.Header.Set("Content-Type", "application/json")
+				out.Header.Set("Idempotency-Key", uuid.NewString())
+				caller, _, _ := net.SplitHostPort(out.RemoteAddr)
+				out = out.WithContext(context.WithValue(out.Context(), publicCallerProofContext{}, publicCallerProofInput{token: c.publicInternalToken, bodySHA256: hash(nil), callerIP: caller}))
+			}
+			inference.ServeHTTP(w, out)
+			return
+		}
+		if catalogRequest {
 			var models []hostedModel
 			params := map[string]any{"secret": bearer}
 			if callerSession != "" {
@@ -204,18 +257,50 @@ func (c *core) publicProxyHandler(secret, internalToken string) (http.Handler, e
 			rows := make([]map[string]any, 0, len(models))
 			for _, model := range models {
 				if model.ID != "" {
-					callable := model.Model
+					callable := model.CallableID
+					if callable == "" {
+						callable = model.Model
+					}
 					if callable == "" {
 						callable = model.ID
 					}
-					rows = append(rows, map[string]any{"id": callable, "deploymentId": model.ID, "object": "model", "name": model.Name, "model": model.Model, "modelType": model.ModelType})
+					if codexCatalog {
+						if model.ModelType == "" || model.ModelType == "llm" {
+							rows = append(rows, codexModelEntry(callable, model.Name, len(rows), int64(model.ContextWindow)))
+						}
+						continue
+					}
+					name := model.Name
+					if name == "" {
+						name = callable
+					}
+					row := model.withContextWindow(map[string]any{
+						"id": callable, "deploymentId": model.ID, "object": "model",
+						"type": "model", "display_name": name, "lifecycle": "active",
+						"created_at": "1970-01-01T00:00:00Z", // Anthropic's sentinel for an unknown release date.
+						"name":       model.Name, "model": model.Model, "modelType": model.ModelType,
+					})
+					if model.ContextWindow > 0 {
+						row["max_input_tokens"] = model.ContextWindow
+					}
+					rows = append(rows, row)
 				}
 			}
+			if codexCatalog {
+				writeCodexCatalog(w, rows)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": rows})
+			var firstID, lastID any
+			if len(rows) > 0 {
+				firstID, lastID = rows[0]["id"], rows[len(rows)-1]["id"]
+			}
+			json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": rows, "has_more": false, "first_id": firstID, "last_id": lastID})
 			return
 		}
-		release := reserveInferenceUpload(w, r, out.RemoteAddr)
+		release := prepareInferenceUpload(w, r, out.RemoteAddr, func(remote string, bytes int64) func() {
+			return capacity.acquireUpload(ctx, remote, bytes, !phoneLAN && !mediaSubmit)
+		})
 		if release == nil {
 			return
 		}
@@ -239,16 +324,50 @@ func (c *core) publicProxyHandler(secret, internalToken string) (http.Handler, e
 			return
 		}
 		setInferenceBody(out, raw)
+		if phoneLAN {
+			if (!phoneLANPreparation && len(raw) > 1024) || !nodePattern.MatchString(model) || callerSession != "" || strings.HasPrefix(bearer, "ses_") || strings.HasPrefix(bearer, "nn_test_") {
+				http.Error(w, "invalid phone LAN route query", http.StatusBadRequest)
+				return
+			}
+			if out.Header.Get("Idempotency-Key") == "" {
+				if phoneLANPreparation {
+					http.Error(w, "idempotency key required", http.StatusBadRequest)
+					return
+				}
+				out.Header.Set("Idempotency-Key", uuid.NewString())
+			}
+			caller, _, _ := net.SplitHostPort(out.RemoteAddr)
+			out = out.WithContext(context.WithValue(out.Context(), publicCallerProofContext{}, publicCallerProofInput{token: c.publicInternalToken, bodySHA256: hash(raw), callerIP: caller}))
+			inference.ServeHTTP(w, out)
+			return
+		}
 		var admission struct {
-			Hosted       *bool  `json:"hosted"`
-			DeploymentID string `json:"deploymentId"`
+			Hosted         *bool  `json:"hosted"`
+			DeploymentID   string `json:"deploymentId"`
+			InferencePath  string `json:"inferencePath"`
+			Model          string `json:"model"`
+			Revision       int64  `json:"revision"`
+			SupportsImages bool   `json:"supportsImages"`
+			SupportsAudio  bool   `json:"supportsAudio"`
+			SupportsVideo  bool   `json:"supportsVideo"`
 		}
 		params := map[string]any{"secret": bearer, "model": model}
+		if gemini.IsInference() {
+			params["ingressProtocol"] = peernet.GeminiModelsPath
+		}
 		if callerSession != "" {
 			params["session"] = callerSession
 		}
 		if c.publicControl(ctx, "/authorize", params, &admission) != nil || admission.Hosted == nil {
+			if gemini.IsInference() {
+				peernet.WriteGeminiError(w, http.StatusForbidden, "Model authorization rejected")
+				return
+			}
 			http.Error(w, "model authorization rejected", http.StatusForbidden)
+			return
+		}
+		if *admission.Hosted && mediaSubmit {
+			http.Error(w, "unsupported hosted media model", http.StatusBadRequest)
 			return
 		}
 		if *admission.Hosted {
@@ -257,7 +376,14 @@ func (c *core) publicProxyHandler(secret, internalToken string) (http.Handler, e
 				return
 			}
 			defer c.publicResources.models.Add(1)
-			c.executeHosted(w, out, admission.DeploymentID, raw)
+			if gemini.IsInference() {
+				c.executeHosted(w, out, admission.DeploymentID, raw, hostedGeminiRoute{
+					protocol: admission.InferencePath, model: admission.Model, revision: admission.Revision,
+					images: admission.SupportsImages, audio: admission.SupportsAudio, video: admission.SupportsVideo,
+				})
+			} else {
+				c.executeHosted(w, out, admission.DeploymentID, raw)
+			}
 			return
 		}
 		if callerSession != "" {
@@ -317,7 +443,7 @@ func servePublicProxy() error {
 	if err != nil {
 		return fmt.Errorf("public proxy listener unavailable: %w", err)
 	}
-	server := &http.Server{Handler: instrumentCoreHTTP(handler), ConnState: c.publicResources.connectionState, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	server := &http.Server{Handler: instrumentCoreHTTP(handler), ConnState: c.publicResources.connectionState, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: publicProxyReadTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() { <-ctx.Done(); server.Close() }()

@@ -7,8 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 )
 
 type listedModel struct {
@@ -80,24 +83,50 @@ func listModels(endpoint, apiKey string) ([]listedModel, error) {
 	return listModelsWithPolicy(endpoint, apiKey, policy)
 }
 func listModelsWithPolicy(endpoint, apiKey string, policy supplyPolicy) ([]listedModel, error) {
-	u, err := modelListURLWithPolicy(endpoint, policy)
-	if err != nil {
-		return nil, err
-	}
+	return listModelsForProtocol(endpoint, apiKey, "", policy)
+}
+
+func listModelsForProtocol(endpoint, apiKey, inferencePath string, policy supplyPolicy) ([]listedModel, error) {
 	if len(apiKey) > 4096 {
 		return nil, errors.New("invalid upstream API key")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	client := policy.client(8 * time.Second)
+	defer client.CloseIdleConnections()
+	if inferencePath == peernet.GeminiModelsPath {
+		return listGeminiModels(ctx, client, policy, endpoint, apiKey)
+	}
+	u, err := modelListURLWithPolicy(endpoint, policy)
+	if err != nil {
+		return nil, err
+	}
+	body, err := readModelListPage(ctx, client, u.String(), "Authorization", apiKey)
+	if err != nil {
+		return nil, err
+	}
+	models, err := decodeListedModels(body)
+	if err != nil {
+		return nil, err
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/models")
+	for index := range models {
+		models[index].Endpoint = u.String()
+	}
+	return models, nil
+}
+
+func readModelListPage(ctx context.Context, client *http.Client, endpoint, header, value string) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, errors.New("invalid model service address")
 	}
-	if apiKey != "" {
-		request.Header.Set("Authorization", "Bearer "+apiKey)
+	if value != "" {
+		if header == "Authorization" {
+			value = "Bearer " + value
+		}
+		request.Header.Set(header, value)
 	}
-	client := policy.client(8 * time.Second)
-	defer client.CloseIdleConnections()
 	response, err := client.Do(request)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -113,16 +142,72 @@ func listModelsWithPolicy(endpoint, apiKey string, policy supplyPolicy) ([]liste
 	if err != nil || len(body) > 1<<20 {
 		return nil, errors.New("model list response exceeds limit")
 	}
-	models, err := decodeListedModels(body)
+	return body, nil
+}
+
+func listGeminiModels(ctx context.Context, client *http.Client, policy supplyPolicy, endpoint, apiKey string) ([]listedModel, error) {
+	validated, err := policy.endpoint(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	target, err := peernet.GeminiUpstreamURL(validated.String(), &url.URL{Path: peernet.GeminiModelsPath})
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(target)
 	if err != nil {
 		return nil, err
 	}
 	base := *u
-	base.Path = strings.TrimSuffix(base.Path, "/models")
-	for index := range models {
-		models[index].Endpoint = base.String()
+	base.Path = strings.TrimSuffix(base.Path, peernet.GeminiModelsPath)
+	var models []listedModel
+	seen := map[string]bool{}
+	for range 10 {
+		body, err := readModelListPage(ctx, client, u.String(), "X-Goog-Api-Key", apiKey)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Models []struct {
+				Name        string   `json:"name"`
+				DisplayName string   `json:"displayName"`
+				Description string   `json:"description"`
+				InputLimit  int      `json:"inputTokenLimit"`
+				Methods     []string `json:"supportedGenerationMethods"`
+			} `json:"models"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, errors.New("invalid model list response")
+		}
+		for _, item := range page.Models {
+			id, ok := strings.CutPrefix(item.Name, "models/")
+			if !ok || !peernet.ValidGeminiModelID(id) || (item.Methods != nil && !slices.Contains(item.Methods, "generateContent")) {
+				continue
+			}
+			model := listedModel{ID: item.Name, Name: item.DisplayName, Description: item.Description, Endpoint: base.String()}
+			if item.InputLimit > 0 {
+				model.ContextLength = item.InputLimit
+			}
+			models = append(models, model)
+			if len(models) > 500 {
+				return nil, errors.New("model list exceeds limit")
+			}
+		}
+		token := page.NextPageToken
+		if token == "" {
+			if len(models) == 0 {
+				return nil, errors.New("model service returned no models")
+			}
+			return models, nil
+		}
+		if len(token) > 1024 || seen[token] {
+			return nil, errors.New("invalid model list response")
+		}
+		seen[token] = true
+		u.RawQuery = url.Values{"pageToken": {token}}.Encode()
 	}
-	return models, nil
+	return nil, errors.New("model list exceeds limit")
 }
 
 func localModelServiceAvailable(endpoint string) bool {

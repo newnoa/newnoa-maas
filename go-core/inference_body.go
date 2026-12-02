@@ -41,6 +41,10 @@ func readInferenceBody(r *http.Request) ([]byte, error) {
 }
 
 func reserveInferenceUpload(w http.ResponseWriter, r *http.Request, remote string) func() {
+	return prepareInferenceUpload(w, r, remote, inferenceUploads.Reserve)
+}
+
+func prepareInferenceUpload(w http.ResponseWriter, r *http.Request, remote string, reserve func(string, int64) func()) func() {
 	limit := inferenceRequestLimit(r.URL.Path)
 	if r.ContentLength > limit {
 		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
@@ -52,10 +56,12 @@ func reserveInferenceUpload(w http.ResponseWriter, r *http.Request, remote strin
 		declared = -1
 	}
 	charged := admission.BodyLimit(declared, limit)
-	release := inferenceUploads.Reserve(remote, charged)
+	release := reserve(remote, charged)
 	if release == nil {
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "proxy is busy", http.StatusTooManyRequests)
+		if r.Context().Err() == nil {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "proxy is busy", http.StatusTooManyRequests)
+		}
 		return nil
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, charged)

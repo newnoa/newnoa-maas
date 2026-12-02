@@ -40,6 +40,9 @@ func verifiedOverlayArtifact(name string) (string, error) {
 		suffix = ".exe"
 	}
 	path := filepath.Join(filepath.Dir(exe), name+suffix)
+	if path, handled, err := platformOverlayArtifact(filepath.Dir(exe), name); handled {
+		return path, err
+	}
 	digest, err := artifactDigest(path)
 	if err != nil {
 		return "", errors.New("EasyTier is not installed")
@@ -66,7 +69,7 @@ func loopbackPort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 func overlayFlags() map[string]any {
-	return map[string]any{"no_tun": true, "use_smoltcp": true, "bind_device": false, "enable_ipv6": false, "disable_upnp": true, "disable_kcp_input": true, "disable_quic_input": true, "relay_network_whitelist": ""}
+	return map[string]any{"no_tun": true, "use_smoltcp": true, "bind_device": false, "enable_ipv6": false, "disable_upnp": true, "disable_kcp_input": true, "disable_quic_input": true, "relay_network_whitelist": "", "enable_encryption": true, "encryption_algorithm": "aes-gcm"}
 }
 func overlayBase(name, secret, host string) map[string]any {
 	return map[string]any{"hostname": host, "listeners": []string{}, "network_identity": map[string]any{"network_name": name, "network_secret": secret}, "stun_servers": []string{"stun.easyvoip.com:3478", "stun.miwifi.com:3478", "stun.chat.bilibili.com:3478", "stun.cloudflare.com:3478"}, "flags": overlayFlags()}
@@ -119,6 +122,7 @@ func startOverlayProcess(parent context.Context, binary string, config map[strin
 	p := &overlayProcess{dir: dir, cancel: cancel, done: make(chan struct{}), logs: &peerLogTail{}}
 	start := func() (*exec.Cmd, error) {
 		cmd := exec.CommandContext(ctx, binary, "-c", path, "--rpc-portal", fmt.Sprintf("127.0.0.1:%d", rpcPort), "--console-log-level", "warn")
+		configureOverlayProcess(cmd)
 		cmd.Stdout, cmd.Stderr = p.logs, p.logs
 		if err := cmd.Start(); err != nil {
 			return nil, err

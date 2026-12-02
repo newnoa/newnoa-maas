@@ -97,8 +97,11 @@ func TestBrowserBoundaryPublicDomains(t *testing.T) {
 		t.Run("runtime="+mode, func(t *testing.T) {
 			t.Setenv("NEWNOA_RUNTIME_MODE", mode)
 			handler := browserBoundary(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
-			for _, host := range []string{"h5.example.invalid", "dev-h5.example.invalid", "sit-h5.example.invalid", "dev-h5-cn.example.invalid"} {
-				origins := []string{"", "https://" + host, "http://" + host, "https://" + host + ".attacker.example", "https://" + host + "/path", "https://" + host + "?query=1", "https://" + host + "?", "https://" + host + "#", "https://user@" + host, "https://" + host + ":6060", "null", "http://localhost:15179", "https://h5.example.invalid", "https://dev-h5.example.invalid", "https://sit-h5.example.invalid", "https://dev-h5-cn.example.invalid"}
+
+			publicHosts := []string{"h5.example.invalid", "h5-secondary.example.invalid"}
+			t.Setenv("NEWNOA_BROWSER_HOSTS", strings.Join(publicHosts, ","))
+			for _, host := range publicHosts {
+				origins := []string{"", "https://" + host, "http://" + host, "https://" + host + ".attacker.example", "https://" + host + "/path", "https://" + host + "?query=1", "https://" + host + "?", "https://" + host + "#", "https://user@" + host, "https://" + host + ":6060", "null", "http://localhost:15179", "https://h5.newnoa.com", "https://untrusted-host-1.example.invalid", "https://untrusted-host-2.example.invalid", "https://untrusted-host-1.example.invalid"}
 				for _, origin := range origins {
 					t.Run(host+"/"+origin, func(t *testing.T) {
 						r := httptest.NewRequest("POST", "/api/local/core", nil)
@@ -126,7 +129,8 @@ func TestBrowserBoundaryPublicDomains(t *testing.T) {
 					}
 				}
 			}
-			for _, origin := range []string{"https://h5.example.invalid", "https://dev-h5.example.invalid", "https://sit-h5.example.invalid", "https://dev-h5-cn.example.invalid"} {
+			for _, host := range publicHosts {
+				origin := "https://" + host
 				r := httptest.NewRequest("POST", "/api/local/core", nil)
 				r.Host = "localhost:18092"
 				r.Header.Set("Origin", origin)

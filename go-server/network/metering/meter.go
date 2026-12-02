@@ -50,6 +50,8 @@ type Meter struct {
 	snapshot            Snapshot
 	terminal, finished  bool
 	outputUsageEvidence bool
+	allowOutputLimit    bool
+	reportedUsageOnly   bool
 	err                 error
 	currentEvent        string
 	rejection           Rejection
@@ -75,6 +77,23 @@ func New(model, protocol string, requestBytes []byte) (*Meter, error) {
 		}
 	}
 	return m, nil
+}
+
+// AllowResponsesOutputLimit accepts a Responses max_output_tokens terminal result.
+// Set it before feeding the response when the caller can represent this outcome.
+func (m *Meter) AllowResponsesOutputLimit() {
+	m.allowOutputLimit = m.protocol == "/v1/responses"
+}
+
+// ReportedUsageOnly leaves protocol and content validation enabled and omits
+// estimated token counts. Set it before persisting a snapshot or feeding data.
+func (m *Meter) ReportedUsageOnly() {
+	m.reportedUsageOnly = true
+	m.snapshot.EstimatedInputTokens = nil
+	m.snapshot.EstimatedOutputTokens = nil
+	m.snapshot.Estimator = "reported-only-v1"
+	m.snapshot.Encoding = "unavailable"
+	clear(m.dirty)
 }
 
 func (m *Meter) Snapshot() Snapshot {
@@ -205,7 +224,7 @@ func (m *Meter) Finish() ([]byte, error) {
 	}
 	m.finished = true
 	if m.mode == 'j' {
-		if err := m.document(m.pending, true); err != nil {
+		if err := m.document(m.pending, "", true); err != nil {
 			return m.fail(err)
 		}
 		if err := m.recount(); err != nil {
@@ -246,14 +265,14 @@ func (m *Meter) event(raw []byte) error {
 			return ErrProtocol
 		}
 	}
-	if name == "error" || name == "response.failed" || name == "response.incomplete" {
+	if name == "error" || name == "response.failed" || name == "response.incomplete" && (!m.allowOutputLimit || len(data) == 0) {
 		m.observeFailureUsage(data)
 		return ErrProtocol
 	}
 	if len(data) == 0 {
 		return nil
 	}
-	if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+	if name != "response.incomplete" && bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 		if m.terminal {
 			return nil
 		}
@@ -264,7 +283,7 @@ func (m *Meter) event(raw []byte) error {
 	if m.terminal {
 		return ErrProtocol
 	}
-	return m.document(data, false)
+	return m.document(data, name, false)
 }
 
 func decode(raw []byte) (map[string]json.RawMessage, error) {
@@ -371,7 +390,9 @@ func (m *Meter) appendLane(key, text string, snapshot bool) error {
 	}
 	old.text.WriteString(text)
 	m.retained += len(text)
-	m.dirty[key] = true
+	if !m.reportedUsageOnly {
+		m.dirty[key] = true
+	}
 	m.snapshot.ResponseStarted = true
 	return nil
 }
@@ -381,7 +402,7 @@ func (m *Meter) finalUsage() {
 	m.snapshot.TerminalUsage = m.terminal && m.outputUsageEvidence && u != nil && u.InputTokens != nil && u.OutputTokens != nil
 }
 
-func (m *Meter) document(raw []byte, whole bool) error {
+func (m *Meter) document(raw []byte, event string, whole bool) error {
 	m.currentEvent = "none"
 	b, err := decode(raw)
 	if err != nil {
@@ -393,7 +414,10 @@ func (m *Meter) document(raw []byte, whole bool) error {
 	}
 	kind := str(b["type"])
 	m.currentEvent = rejectionEvent(kind)
-	if kind == "error" || kind == "response.failed" || kind == "response.incomplete" || str(b["status"]) == "failed" || str(b["status"]) == "incomplete" {
+	status := str(b["status"])
+	incomplete := kind == "response.incomplete" || event == "response.incomplete" || status == "incomplete"
+	outputLimit := incomplete && m.acceptsOutputLimit(b, event, kind, whole)
+	if kind == "error" || kind == "response.failed" || status == "failed" || incomplete && !outputLimit {
 		m.observeFailureUsage(raw)
 		return ErrProtocol
 	}
@@ -451,7 +475,7 @@ func (m *Meter) document(raw []byte, whole bool) error {
 			}
 		}
 	case "/v1/responses":
-		valid, err = m.responses(b, kind, whole)
+		valid, err = m.responses(b, kind, whole, outputLimit)
 		if err != nil {
 			return err
 		}
@@ -501,16 +525,33 @@ func (m *Meter) document(raw []byte, whole bool) error {
 	return nil
 }
 
-func (m *Meter) responses(b map[string]json.RawMessage, kind string, whole bool) (bool, error) {
+func (m *Meter) acceptsOutputLimit(b map[string]json.RawMessage, event, kind string, whole bool) bool {
+	if !m.allowOutputLimit {
+		return false
+	}
+	if !whole {
+		if kind != "response.incomplete" || event != "" && event != kind {
+			return false
+		}
+		b = obj(b["response"])
+	}
+	if value := b["error"]; len(value) != 0 && string(value) != "null" {
+		return false
+	}
+	return str(b["status"]) == "incomplete" &&
+		str(obj(b["incomplete_details"])["reason"]) == "max_output_tokens"
+}
+
+func (m *Meter) responses(b map[string]json.RawMessage, kind string, whole, outputLimit bool) (bool, error) {
 	response := b
 	if !whole {
 		response = obj(b["response"])
 	}
-	if whole || kind == "response.completed" || kind == "response.done" {
+	if whole || kind == "response.completed" || kind == "response.done" || outputLimit {
 		if response == nil {
 			return false, ErrProtocol
 		}
-		if status := str(response["status"]); status != "" && status != "completed" {
+		if status := str(response["status"]); !outputLimit && status != "" && status != "completed" {
 			return false, ErrProtocol
 		}
 		for oi, rawItem := range arr(response["output"]) {
@@ -665,6 +706,9 @@ func (m *Meter) messageBlock(b map[string]json.RawMessage, n int, whole bool) er
 
 // Recount once per changed lane per Feed batch, never once per event or Snapshot.
 func (m *Meter) recount() error {
+	if m.reportedUsageOnly {
+		return nil
+	}
 	total := int64(0)
 	if m.snapshot.EstimatedOutputTokens != nil {
 		total = *m.snapshot.EstimatedOutputTokens

@@ -355,6 +355,14 @@ func (c *core) compressInference(next http.Handler) http.Handler {
 			// Statistics are best effort; a local database failure must not block inference.
 			_ = c.recordCompressionStats(r.Context(), account, before, after, time.Now())
 		}
+		if account != "" && before > after && after >= 0 {
+			defer func() {
+				id := w.Header().Get("X-Newnoa-Request")
+				if nodePattern.MatchString(id) {
+					_ = c.recordRequestCompression(context.WithoutCancel(r.Context()), account, id, before-after, time.Now())
+				}
+			}()
+		}
 		next.ServeHTTP(w, r)
 	})
 }

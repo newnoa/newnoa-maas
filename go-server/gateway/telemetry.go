@@ -65,7 +65,7 @@ func initTelemetry(service string) (func(), error) {
 		return nil, err
 	}
 	res, err := resource.Merge(resource.NewWithAttributes("",
-		attribute.String("service.version", "0.4.7"),
+		attribute.String("service.version", "0.5.0"),
 		attribute.String("deployment.environment.name", environment),
 	), envResource)
 	if err != nil {
@@ -316,6 +316,9 @@ func instrumentClient(next http.RoundTripper, propagate bool) http.RoundTripper 
 }
 
 func gatewayRoute(r *http.Request) string {
+	if r.URL.Path == "/v1/phone/lan" || r.URL.Path == phoneLanPreparePath {
+		return r.Method + " " + r.URL.Path
+	}
 	if strings.HasPrefix(r.URL.Path, "/internal/evaluations/") {
 		return "POST /internal/evaluations/{id}"
 	}

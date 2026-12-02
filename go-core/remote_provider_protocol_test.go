@@ -55,6 +55,8 @@ func TestRemoteProtocolCLI(t *testing.T) {
 			default:
 				if agent == "codex" {
 					fmt.Print("codex-cli 0.169.0")
+				} else if agent == "grok" {
+					fmt.Print("grok 1.0.92 (b06756fd6256) [stable]")
 				} else if agent == "pi" {
 					fmt.Print("1.5.2")
 				} else {
@@ -87,6 +89,49 @@ func TestRemoteProtocolCLI(t *testing.T) {
 		var method, typ string
 		_ = json.Unmarshal(m["method"], &method)
 		_ = json.Unmarshal(m["type"], &typ)
+		if agent == "grok" {
+			var result any
+			switch method {
+			case "initialize":
+				credential := "offline-grok-key"
+				if mode == "authorization" {
+					credential = "nref_fixture_authorization"
+				}
+				args := strings.Join(os.Args, " ")
+				if !strings.HasSuffix(args, " -- agent --no-leader --model newnoa-managed stdio") ||
+					os.Getenv("NEWNOA_GROK_CREDENTIAL") != credential ||
+					os.Getenv("XAI_API_KEY") != "newnoa-grok-local-catalog" || os.Getenv("HTTPS_PROXY") != "" {
+					os.Exit(9)
+				}
+				result = map[string]any{"protocolVersion": 1}
+			case "session/new":
+				if mode != "authorization" {
+					os.Exit(9)
+				}
+				result = map[string]any{"sessionId": "authorized-fixture", "models": map[string]string{"currentModelId": "newnoa-managed"}}
+			case "session/load":
+				var params struct {
+					ID string `json:"sessionId"`
+				}
+				_ = json.Unmarshal(m["params"], &params)
+				if params.ID != "original" {
+					os.Exit(9)
+				}
+				model := "newnoa-managed"
+				if mode == "wrong-model" {
+					model = "unexpected-model"
+				}
+				result = map[string]any{"sessionId": "original", "models": map[string]string{"currentModelId": model}}
+			case "session/prompt":
+				_ = e.Encode(map[string]any{"jsonrpc": "2.0", "id": m["id"],
+					"error": map[string]any{"code": -32000, "data": map[string]int{"http_status": 402}}})
+				continue
+			default:
+				os.Exit(9)
+			}
+			_ = e.Encode(map[string]any{"jsonrpc": "2.0", "id": m["id"], "result": result})
+			continue
+		}
 		if agent == "hermes" {
 			var result any
 			if method == "initialize" {

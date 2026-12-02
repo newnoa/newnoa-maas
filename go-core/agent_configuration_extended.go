@@ -284,10 +284,9 @@ func (c *core) previewExtendedAgent(agent, apiKey string, draft agentExtendedCon
 			for _, effort := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"} {
 				reasoning = append(reasoning, map[string]string{"effort": effort, "description": effort})
 			}
-			item := map[string]any{"base_instructions": codexExtendedBaseInstructions, "slug": m.mappingID(), "display_name": display, "description": nil, "supported_reasoning_levels": reasoning, "shell_type": "unified_exec", "visibility": "list", "supported_in_api": true, "priority": index, "upgrade": nil, "support_verbosity": false, "default_verbosity": nil, "apply_patch_tool_type": nil, "truncation_policy": map[string]any{"mode": "bytes", "limit": 10000}, "experimental_supported_tools": []string{}, "input_modalities": []string{"text", "image"}}
-			if m.ContextWindow > 0 {
-				item["context_window"] = m.ContextWindow
-			}
+			item := codexModelEntry(m.mappingID(), display, index, m.ContextWindow)
+			item["supported_reasoning_levels"] = reasoning
+			item["input_modalities"] = []string{"text", "image"}
 			models = append(models, item)
 		}
 		file.Content, err = json.MarshalIndent(map[string]any{"models": models}, "", "  ")

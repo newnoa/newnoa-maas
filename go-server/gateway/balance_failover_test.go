@@ -162,6 +162,10 @@ func TestGatewayBalanceRejectionRetriesOnceBeforeWritingResponse(t *testing.T) {
 				if response.Code != 200 || !strings.Contains(response.Body.String(), "first fragment") || primaryReported.Load() {
 					t.Fatalf("interrupted stream changed: %d %s", response.Code, response.Body.String())
 				}
+			} else if tc.status == http.StatusTooManyRequests {
+				if response.Code != http.StatusTooManyRequests || primaryReported.Load() {
+					t.Fatalf("rate limit changed or reported as a balance failure: %d", response.Code)
+				}
 			} else if response.Code != 502 {
 				t.Fatalf("expected failure, got %d", response.Code)
 			}

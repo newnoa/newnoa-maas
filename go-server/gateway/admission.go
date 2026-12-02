@@ -24,12 +24,15 @@ type admissionState struct {
 }
 
 type dispatchResult struct {
+	Replayed bool   `json:"replayed"`
+	Status   string `json:"status"`
 	admissionState
 	ID               string  `json:"requestId"`
 	Permit           string  `json:"permit"`
 	Endpoint         string  `json:"endpoint"`
 	Key              string  `json:"apiKey"`
 	Model            string  `json:"model"`
+	InferencePath    string  `json:"inferencePath"`
 	DeploymentID     string  `json:"deploymentId"`
 	DeploymentMethod string  `json:"deploymentMethod"`
 	Revision         int64   `json:"revision"`

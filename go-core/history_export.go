@@ -204,7 +204,10 @@ func writeHistoryExport(ctx context.Context, store historyRepository, viewer str
 		return result, err
 	}
 	writer := bufio.NewWriterSize(output, 64<<10)
-	columns := []string{"id", "createdAt", "modelName", "model", "callerEmail", "keyName", "protocol", "httpStatus", "durationMs", "callerSource", "reasoningEffort", "clientIp", "firstTokenMs", "outputTps", "interrupted", "inputTokens", "outputTokens", "cacheWriteTokens", "cachedInputTokens", "pointsConsumed", "modelCategory", "imageUsage", "imagePricing", "imageCosts", "imageMetadata", "pointsMultiplier", "effectivePointsMultiplier", "longContextPricing", "longContextApplied", "longContextThreshold", "request", "response"}
+	columns := []string{"id", "createdAt", "modelName", "model", "callerEmail", "keyName", "protocol", "httpStatus", "durationMs", "callerSource", "reasoningEffort", "clientIp", "firstTokenMs", "outputTps", "interrupted", "inputTokens", "outputTokens", "cacheWriteTokens", "cachedInputTokens", "pointsConsumed", "modelCategory", "imageUsage", "imagePricing", "imageCosts", "imageMetadata", "pointsMultiplier", "effectivePointsMultiplier", "longContextPricing", "longContextApplied", "longContextThreshold", "request", "response", "billingMode", "pointsPerRequest", "requestCount", "imageOperation", "modelType", "musicOperation", "musicMaxMode"}
+	if q.ModelCategory == "video" {
+		columns = append(columns, videoHistoryFields...)
+	}
 	csvWriter := csv.NewWriter(writer)
 	if format == "json" {
 		_, err = writer.WriteString("[")

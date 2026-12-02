@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 )
 
 type gatewaySessionContext struct{}
@@ -36,9 +40,29 @@ func inferenceWithSelector(gateway string, selector *gatewaySelector) (http.Hand
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.FlushInterval = -1
 	proxy.Transport = telemetryTransport{next: gatewayTransport{}, propagate: true, route: "desktop.gateway"}
+	proxy.ModifyResponse = func(response *http.Response) error {
+		if response.Request == nil || response.Request.Context().Value(failoverAttemptContext{}) == nil {
+			response.Header.Del(failoverSignalHeader)
+		}
+		return nil
+	}
+	markDialFailure := func(w http.ResponseWriter, r *http.Request, cause error) {
+		var transport *net.OpError
+		if errors.As(cause, &transport) && transport.Op == "dial" {
+			markFailoverRejection(r.Context(), w, "unavailable")
+		}
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, cause error) {
+		markDialFailure(w, r, cause)
+		w.WriteHeader(http.StatusBadGateway)
+	}
 	director := proxy.Director
 	proxy.Director = func(request *http.Request) {
 		director(request)
+		request.Header.Del(peernet.ModelFailoverNonceHeader)
+		if nonce := failoverNonce(request.Context()); nonce != "" {
+			request.Header.Set(peernet.ModelFailoverNonceHeader, nonce)
+		}
 		if endpoint, ok := request.Context().Value(selectedGatewayContext{}).(gatewayEndpoint); ok {
 			u, _ := url.Parse(gatewayBase(endpoint))
 			request.URL.Scheme, request.URL.Host, request.Host = u.Scheme, u.Host, u.Host
@@ -46,11 +70,24 @@ func inferenceWithSelector(gateway string, selector *gatewaySelector) (http.Hand
 		}
 		request.Host = target.Host
 	}
+	geminiProxy := *proxy
+	geminiProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, cause error) {
+		markDialFailure(w, r, cause)
+		peernet.WriteGeminiError(w, http.StatusBadGateway, "Go Server unavailable")
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		model := ""
+		gemini, isGemini := peernet.ParseGeminiRequest(request.Method, request.URL)
+		if gemini.IsInference() {
+			model = gemini.Model
+		}
 		if request.Method == http.MethodPost && request.Body != nil {
 			raw, err := readInferenceBody(request)
 			if err != nil {
+				if isGemini {
+					peernet.WriteGeminiError(w, http.StatusRequestEntityTooLarge, "Request too large")
+					return
+				}
 				http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 				return
 			}
@@ -74,7 +111,7 @@ func inferenceWithSelector(gateway string, selector *gatewaySelector) (http.Hand
 					}
 					part.Close()
 				}
-			} else {
+			} else if !isGemini {
 				var body struct {
 					Model string `json:"model"`
 				}
@@ -93,11 +130,20 @@ func inferenceWithSelector(gateway string, selector *gatewaySelector) (http.Hand
 			}
 			chosen, ok := selector.selectGatewayForModel(ctx, key, model)
 			if !ok {
+				markFailoverRejection(ctx, w, "unavailable")
+				if isGemini {
+					peernet.WriteGeminiError(w, http.StatusServiceUnavailable, "Authorized Go Server unavailable")
+					return
+				}
 				historyRejectBeforeAuthorization(w, "Authorized Go Server unavailable", http.StatusServiceUnavailable)
 				return
 			}
 			request = request.WithContext(context.WithValue(request.Context(), selectedGatewayContext{}, chosen))
 		}
-		proxy.ServeHTTP(w, request)
+		if isGemini {
+			geminiProxy.ServeHTTP(w, request)
+		} else {
+			proxy.ServeHTTP(w, request)
+		}
 	}), nil
 }

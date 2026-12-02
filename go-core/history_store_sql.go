@@ -302,7 +302,7 @@ func (s *sqlHistoryRepository) where(ctx context.Context, viewer string, q histo
 	if q.ModelCategory != "" {
 		where += " AND model_category=?"
 		args = append(args, historyStorageLeaf(q.ModelCategory))
-		where += s.speechFilter(q.ModelCategory)
+		where += s.modelTypeFilter(q.ModelCategory)
 	}
 	if q.TestModelType != "" {
 		agent, modelType := "json_extract(metadata,'$.agent')", "json_extract(metadata,'$.modelType')"
@@ -563,8 +563,8 @@ func historyDuplicateIndex(err error) bool {
 	return errors.As(err, &e) && e.Number == 1061
 }
 
-func (s *sqlHistoryRepository) speechFilter(category string) string {
-	if category != "audio" && category != "text" {
+func (s *sqlHistoryRepository) modelTypeFilter(category string) string {
+	if category != "audio" && category != "text" && category != "music" && category != "asr" && category != "video" {
 		return ""
 	}
 	field := "json_extract(metadata,'$.modelType')"
@@ -574,7 +574,10 @@ func (s *sqlHistoryRepository) speechFilter(category string) string {
 		field = "JSON_UNQUOTE(JSON_EXTRACT(metadata,'$.modelType'))"
 	}
 	if category == "audio" {
-		return " AND (" + field + ")='asr'"
+		return " AND (" + field + ") IN ('asr','music')"
 	}
-	return " AND COALESCE(" + field + ",'')<>'asr'"
+	if category == "music" || category == "asr" || category == "video" {
+		return " AND (" + field + ")='" + category + "'"
+	}
+	return " AND COALESCE(" + field + ",'') NOT IN ('asr','music','video')"
 }

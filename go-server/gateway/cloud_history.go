@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 	metering "github.com/newnoa/newnoa-maas/go-server/network/metering"
 )
 
@@ -82,9 +83,16 @@ func (g *gateway) historyRemote(ctx context.Context, path, secret string, body a
 	return nil
 }
 
-func (g *gateway) captureCloudHistory(w http.ResponseWriter, r *http.Request, secret, keyID, requestID string, raw []byte) (http.ResponseWriter, func()) {
+type sourceRecording struct {
+	audio  []byte
+	permit string
+}
+
+func (g *gateway) captureCloudHistory(w http.ResponseWriter, r *http.Request, secret, keyID, requestID string, raw []byte, source ...sourceRecording) (http.ResponseWriter, func()) {
 	noop := func() {}
-	if !historyInferencePath(r.URL.Path) {
+	gemini, _ := peernet.ParseGeminiRequest(r.Method, r.URL)
+	protocol := r.URL.Path
+	if !historyInferencePath(protocol) && !gemini.IsInference() {
 		return w, noop
 	}
 	if _, err := uuid.Parse(keyID); err != nil {
@@ -96,6 +104,14 @@ func (g *gateway) captureCloudHistory(w http.ResponseWriter, r *http.Request, se
 	body, captured, attachments, captureErr := historyPayload(raw, r.Header.Get("Content-Type"))
 	if captureErr != nil {
 		return w, noop
+	}
+	if gemini.IsInference() {
+		protocol = peernet.GeminiModelsPath
+		peernet.RedactGeminiHistory(body, &attachments)
+		captured, captureErr = json.Marshal(body)
+		if captureErr != nil {
+			return w, noop
+		}
 	}
 	conversation := r.Header.Get("X-Newnoa-Conversation-Id")
 	validConversation := len(r.Header.Values("X-Newnoa-Conversation-Id")) <= 1
@@ -133,6 +149,10 @@ func (g *gateway) captureCloudHistory(w http.ResponseWriter, r *http.Request, se
 		writer.ResponseWriter = native.ResponseWriter
 		wrapped = &messagesWriter{writer}
 	}
+	if native, ok := w.(*geminiWriter); ok {
+		writer.ResponseWriter = native.ResponseWriter
+		wrapped = &geminiWriter{writer}
+	}
 	started := time.Now()
 	return wrapped, func() {
 		status := writer.status
@@ -140,6 +160,9 @@ func (g *gateway) captureCloudHistory(w http.ResponseWriter, r *http.Request, se
 			status = http.StatusOK
 		}
 		model, _ := body["model"].(string)
+		if gemini.IsInference() {
+			model = gemini.Model
+		}
 		agent := r.Header.Get("X-Newnoa-Agent")
 		if agent == "" {
 			agent = r.UserAgent()
@@ -151,10 +174,13 @@ func (g *gateway) captureCloudHistory(w http.ResponseWriter, r *http.Request, se
 			return strings.ReplaceAll(strings.ToValidUTF8(value, "?"), "\x00", "?")
 		}
 		response := writer.body.String()
+		if gemini.IsInference() {
+			response = peernet.GeminiHistoryResponse(response)
+		}
 		if imagePath(r.URL.Path) {
 			response = imageHistoryResponse(response)
 		}
-		value := map[string]any{"id": requestID, "requestId": requestID, "storageId": policy.ID, "storageMode": "cloud", "createdAt": started.UTC().Format(time.RFC3339Nano), "finishedAt": time.Now().UTC().Format(time.RFC3339Nano), "durationMs": time.Since(started).Milliseconds(), "model": clean(model, 200), "agent": clean(agent, 200), "keyId": keyID, "protocol": r.URL.Path, "request": clean(string(captured), 32<<20), "response": clean(response, cloudHistoryLimit), "requestTruncated": len(captured) > 32<<20, "responseTruncated": writer.truncated, "httpStatus": status, "interrupted": writer.writeFailed || r.Context().Err() != nil, "contentType": writer.Header().Get("Content-Type"), "transportPath": writer.Header().Get("X-Newnoa-Path")}
+		value := map[string]any{"id": requestID, "requestId": requestID, "storageId": policy.ID, "storageMode": "cloud", "createdAt": started.UTC().Format(time.RFC3339Nano), "finishedAt": time.Now().UTC().Format(time.RFC3339Nano), "durationMs": time.Since(started).Milliseconds(), "model": clean(model, 200), "agent": clean(agent, 200), "keyId": keyID, "protocol": protocol, "request": clean(string(captured), 32<<20), "response": clean(response, cloudHistoryLimit), "requestTruncated": len(captured) > 32<<20, "responseTruncated": writer.truncated, "httpStatus": status, "interrupted": writer.writeFailed || r.Context().Err() != nil, "contentType": writer.Header().Get("Content-Type"), "transportPath": writer.Header().Get("X-Newnoa-Path")}
 		if imagePath(r.URL.Path) {
 			value["imageUsage"] = metering.ParseImageUsage(writer.body.Bytes())
 			value["imageMetadata"] = metering.ImageMetadata(r.URL.Path, raw, writer.body.Bytes())
@@ -162,11 +188,11 @@ func (g *gateway) captureCloudHistory(w http.ResponseWriter, r *http.Request, se
 		if modelType := historyModelType(writer.Header().Get("X-Newnoa-Model-Type")); modelType != "" {
 			value["modelType"] = modelType
 			value["modelCategory"] = "text"
-			if modelType == "image" {
-				value["modelCategory"] = "image"
+			if modelType == "image" || modelType == "video" {
+				value["modelCategory"] = modelType
 			}
 		}
-		if category := writer.Header().Get("X-Newnoa-Model-Category"); category == "text" || category == "image" {
+		if category := writer.Header().Get("X-Newnoa-Model-Category"); category == "text" || category == "image" || category == "video" {
 			value["modelCategory"] = category
 		}
 		if len(attachments) > 0 {
@@ -198,6 +224,12 @@ func (g *gateway) captureCloudHistory(w http.ResponseWriter, r *http.Request, se
 				err = errors.New("cloud history was not acknowledged")
 			}
 			if err == nil {
+				if status >= 200 && status < 300 && len(source) == 1 && len(source[0].audio) > 0 && r.URL.Path == "/v1/audio/transcriptions" {
+					capture := map[string]any{"consent": true, "audio": source[0].audio, "permit": source[0].permit, "gatewayId": g.id, "keyId": keyID}
+					if failure := g.control(delivery, "/requests/"+requestID+"/asr-audio", capture, nil); failure != nil {
+						log.Printf("asr_source_capture_unavailable request=%s", requestID)
+					}
+				}
 				writer.Header().Set("X-Newnoa-History", "saved")
 				return
 			}

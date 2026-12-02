@@ -136,3 +136,38 @@ func TestHistoryLegacyNullMetadataDoesNotStripProvisionalEvidence(t *testing.T) 
 		t.Fatalf("legacy metadata stripped retryable provenance: %v", value)
 	}
 }
+
+func TestHistoryPerRequestEnrichmentStoresPriceAndDropsTokenCounters(t *testing.T) {
+	ctx := context.Background()
+	repo, err := openSQLHistory(ctx, defaultHistoryDatabase(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	const id = "[TEST] per-request image"
+	value := map[string]any{
+		"id": id, "createdAt": time.Now().UTC().Format(time.RFC3339Nano), "modelCategory": "image",
+		"request": "original image request", "inputTokens": 200, "outputTokens": 50, "billingMode": "TOKEN",
+	}
+	if err := repo.Save(ctx, "owner", "own", value); err != nil {
+		t.Fatal(err)
+	}
+	metadata := map[string]any{
+		"modelCategory": "image", "billingMode": "PER_REQUEST", "imageOperation": "generation",
+		"requestCount": 2, "pointsPerRequest": "0.125000", "pointsConsumed": "0.250000",
+		"billingPhase": "final", "pointsStatus": "known", "inputTokens": 300,
+	}
+	if err := repo.Enrich(ctx, "owner", "own", id, metadata); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.Get(ctx, "owner", "own", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["billingMode"] != "PER_REQUEST" || got["imageOperation"] != "generation" ||
+		got["requestCount"] != float64(2) || got["pointsPerRequest"] != "0.125000" ||
+		got["pointsConsumed"] != "0.250000" || got["inputTokens"] != nil || got["outputTokens"] != nil ||
+		got["request"] != "original image request" {
+		t.Fatalf("per-request enrichment produced inconsistent evidence: %v", got)
+	}
+}

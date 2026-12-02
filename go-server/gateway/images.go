@@ -68,7 +68,17 @@ func validImageInput(body map[string]any) bool {
 	return true
 }
 
-func validImages(data []byte) bool {
+// validImageInput has already checked n before constructing the dispatch request.
+func requestedImageCount(body map[string]any) int {
+	if n, ok := body["n"].(float64); ok {
+		return int(n)
+	}
+	return 1
+}
+
+func validImages(data []byte) bool { return validImageCount(data, 10) }
+
+func validImageCount(data []byte, limit int) bool {
 	var result struct {
 		Data []struct {
 			Base64 string `json:"b64_json"`
@@ -76,7 +86,7 @@ func validImages(data []byte) bool {
 		} `json:"data"`
 		Error json.RawMessage `json:"error"`
 	}
-	if len(data) > maxImageResponse || json.Unmarshal(data, &result) != nil || len(result.Error) > 0 && string(result.Error) != "null" || len(result.Data) == 0 || len(result.Data) > 10 {
+	if len(data) > maxImageResponse || json.Unmarshal(data, &result) != nil || len(result.Error) > 0 && string(result.Error) != "null" || len(result.Data) == 0 || len(result.Data) > limit {
 		return false
 	}
 	for _, item := range result.Data {

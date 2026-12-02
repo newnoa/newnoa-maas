@@ -59,8 +59,18 @@ func (s *sqlHistoryRepository) claimCategory(ctx context.Context, tx *sql.Tx, vi
 	if s.engine == "mysql" {
 		stmt = "INSERT IGNORE INTO nn_history_record_locations(viewer,scope,id,model_category) VALUES(?,?,?,?)"
 	}
-	if _, e := tx.ExecContext(ctx, s.bind(stmt), viewer, scope, id, cat); e != nil {
+	inserted, e := tx.ExecContext(ctx, s.bind(stmt), viewer, scope, id, cat)
+	if e != nil {
 		return e
+	}
+	if s.engine == "sqlite" {
+		count, err := inserted.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count == 1 {
+			return nil
+		}
 	}
 	var stored string
 	if e := tx.QueryRowContext(ctx, s.bind("SELECT model_category FROM nn_history_record_locations WHERE viewer=? AND scope=? AND id=?"), viewer, scope, id).Scan(&stored); e != nil {
@@ -73,7 +83,7 @@ func (s *sqlHistoryRepository) claimCategory(ctx context.Context, tx *sql.Tx, vi
 }
 func (s *sqlHistoryRepository) saveCategory(ctx context.Context, viewer, scope string, value map[string]any) error {
 	cat := historyModelCategory(value)
-	if raw, ok := value["modelCategory"]; ok && raw != nil && historyText(raw) != "text" && historyText(raw) != "image" {
+	if !validHistoryRecordCategory(value) {
 		return errors.New("invalid history category")
 	}
 	tx, e := s.db.BeginTx(ctx, nil)
@@ -92,12 +102,63 @@ func (s *sqlHistoryRepository) saveCategory(ctx context.Context, viewer, scope s
 
 const historyRecordColumns = "viewer,scope,id,created,storage_id,caller_id,key_name,payload,metadata,search_text,deleted,model_id,deployment_id,key_id,model_label,key_label,key_prefix,model_category,filter_version,body_version"
 
-func historyCategoryBatchSQL(after bool) string {
+func historyCategoryBatchSQL(after, sqlite bool) string {
 	where := "NOT EXISTS (SELECT 1 FROM nn_history_record_locations l WHERE l.viewer=r.viewer AND l.scope=r.scope AND l.id=r.id)"
 	if after {
 		where = "(r.viewer,r.scope,r.id)>(?,?,?) AND " + where
 	}
-	return "SELECT " + historyRecordColumns + " FROM nn_history_records r WHERE " + where + " ORDER BY viewer,scope,id LIMIT 64"
+	columns := historyRecordColumns
+	if sqlite {
+		// Ordinary bodies stay in SQLite. Read the full payload only when it
+		// may contain a literal or Unicode-escaped packed-body marker.
+		columns = "viewer,scope,id,metadata,instr(payload,'" + historyBodyMarker + "')>0 OR instr(payload,char(92)||'u')>0," +
+			"length(CAST(payload AS BLOB))+length(CAST(metadata AS BLOB))"
+	}
+	return "SELECT " + columns + " FROM nn_history_records r WHERE " + where + " ORDER BY viewer,scope,id LIMIT 64"
+}
+
+// SQLite copies raw legacy records directly from their primary keys. The
+// transaction claims the locations together with the copy. Pre-existing
+// destination rows must match before commit, and every row is checked again
+// before the legacy table is retired.
+func copySQLiteHistoryRows(ctx context.Context, tx *sql.Tx, category string, keys []any) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(keys)/3), ",")
+	batch := "WITH batch(viewer,scope,id) AS (VALUES " + placeholders + ") "
+	locationSQL := batch + "INSERT INTO nn_history_record_locations(viewer,scope,id,model_category) SELECT viewer,scope,id,? FROM batch"
+	args := append(keys, category)
+	if _, err := tx.ExecContext(ctx, locationSQL, args...); err != nil {
+		return err
+	}
+	table := "nn_history_" + category + "_records"
+	source := " FROM batch b CROSS JOIN nn_history_records r WHERE r.viewer=b.viewer AND r.scope=b.scope AND r.id=b.id"
+	columns := "r." + strings.ReplaceAll(historyRecordColumns, ",", ",r.")
+	columns = strings.Replace(columns, ",r.model_category,", ",?,", 1)
+	insert := batch + "INSERT INTO " + table + "(" + historyRecordColumns + ") SELECT " + columns + source + " ON CONFLICT(viewer,scope,id) DO NOTHING"
+	written, err := tx.ExecContext(ctx, insert, args...)
+	if err != nil {
+		return err
+	}
+	inserted, err := written.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if inserted == int64(len(keys)/3) {
+		return nil
+	}
+	matches := batch + "SELECT count(*) FROM batch b CROSS JOIN nn_history_records r CROSS JOIN " + table +
+		" t WHERE r.viewer=b.viewer AND r.scope=b.scope AND r.id=b.id AND t.viewer=b.viewer AND t.scope=b.scope AND t.id=b.id" +
+		" AND t.payload=r.payload COLLATE BINARY AND t.metadata=r.metadata COLLATE BINARY"
+	var count int
+	if err := tx.QueryRowContext(ctx, matches, keys...).Scan(&count); err != nil {
+		return err
+	}
+	if count != len(keys)/3 {
+		return errors.New("history migration body verification failed")
+	}
+	return nil
 }
 
 // Opening is the read barrier: no repository escapes before every committed batch
@@ -171,6 +232,7 @@ func (s *sqlHistoryRepository) initializeCategoryStorage(ctx context.Context) er
 			return e
 		}
 		insertStatements := map[string]*sql.Stmt{}
+		sqliteVerifications := map[string]*sql.Stmt{}
 		for _, cat := range []string{"text", "image"} {
 			query := "INSERT INTO nn_history_" + cat + "_records(" + historyRecordColumns + ") VALUES(" + strings.TrimSuffix(strings.Repeat("?,", 20), ",") + ") ON CONFLICT(viewer,scope,id) DO NOTHING"
 			if s.engine == "mysql" {
@@ -183,6 +245,16 @@ func (s *sqlHistoryRepository) initializeCategoryStorage(ctx context.Context) er
 			}
 			defer statement.Close()
 			insertStatements[cat] = statement
+			if s.engine == "sqlite" {
+				// Check the copied bytes inside SQLite so the driver does not materialize the body again.
+				query = "SELECT 1 FROM nn_history_" + cat + "_records WHERE viewer=? AND scope=? AND id=? AND CAST(payload AS BLOB)=CAST(? AS BLOB) AND CAST(metadata AS BLOB)=CAST(? AS BLOB)"
+				verification, err := s.db.PrepareContext(ctx, query)
+				if err != nil {
+					return err
+				}
+				defer verification.Close()
+				sqliteVerifications[cat] = verification
+			}
 		}
 		var after []any
 		for {
@@ -191,34 +263,49 @@ func (s *sqlHistoryRepository) initializeCategoryStorage(ctx context.Context) er
 				return err
 			}
 			inserts := map[string]*sql.Stmt{}
+			verifications := map[string]*sql.Stmt{}
 			for cat, statement := range insertStatements {
 				inserts[cat] = tx.StmtContext(ctx, statement)
 			}
+			for cat, statement := range sqliteVerifications {
+				verifications[cat] = tx.StmtContext(ctx, statement)
+			}
 			// A location is the resumable checkpoint and global ID binding. Source stays
 			// intact until all bodies/metadata have been byte-verified in target leaves.
-			rows, err := tx.QueryContext(ctx, s.bind(historyCategoryBatchSQL(len(after) != 0)), after...)
+			sqlite := s.engine == "sqlite"
+			rows, err := tx.QueryContext(ctx, s.bind(historyCategoryBatchSQL(len(after) != 0, sqlite)), after...)
 			if err != nil {
 				tx.Rollback()
 				return err
 			}
 			batch := [][]any{}
+			var packedCandidates []bool
 			batchBytes := 0
 			for rows.Next() {
 				values := make([]any, 20)
-				dst := make([]any, 20)
-				for i := range values {
-					dst[i] = &values[i]
+				var rowBytes int
+				if sqlite {
+					var candidate bool
+					err = rows.Scan(&values[0], &values[1], &values[2], &values[8], &candidate, &rowBytes)
+					packedCandidates = append(packedCandidates, candidate)
+				} else {
+					dst := make([]any, len(values))
+					for i := range values {
+						dst[i] = &values[i]
+					}
+					err = rows.Scan(dst...)
+					for i, value := range values {
+						if bytes, ok := value.([]byte); ok {
+							values[i] = string(bytes)
+						}
+					}
+					rowBytes = len(fmt.Sprint(values[7])) + len(fmt.Sprint(values[8]))
 				}
-				if err = rows.Scan(dst...); err != nil {
+				if err != nil {
 					break
 				}
-				for i, v := range values {
-					if b, ok := v.([]byte); ok {
-						values[i] = string(b)
-					}
-				}
 				batch = append(batch, values)
-				batchBytes += len(fmt.Sprint(values[7])) + len(fmt.Sprint(values[8]))
+				batchBytes += rowBytes
 				if batchBytes >= 8<<20 {
 					break
 				}
@@ -232,18 +319,42 @@ func (s *sqlHistoryRepository) initializeCategoryStorage(ctx context.Context) er
 				}
 				return rowErr
 			}
-			for _, v := range batch {
+			rawSQLite := map[string][]any{}
+			for i, v := range batch {
+				if sqlite && packedCandidates[i] {
+					dst := make([]any, len(v))
+					for j := range v {
+						dst[j] = &v[j]
+					}
+					err = tx.QueryRowContext(ctx, "SELECT "+historyRecordColumns+" FROM nn_history_records WHERE viewer=? AND scope=? AND id=?", v[0], v[1], v[2]).Scan(dst...)
+					if err != nil {
+						break
+					}
+				}
+				if sqlite {
+					for j, value := range v {
+						if bytes, ok := value.([]byte); ok {
+							v[j] = string(bytes)
+						}
+					}
+				}
 				var meta map[string]any
 				if err = json.Unmarshal([]byte(fmt.Sprint(v[8])), &meta); err != nil {
 					break
 				}
 				cat := historyModelCategory(meta)
 				v[17] = cat
+				payload := fmt.Sprint(v[7])
+				packed := historyBodyIsPacked(payload)
+				if sqlite && !packed {
+					rawSQLite[cat] = append(rawSQLite[cat], v[0], v[1], v[2])
+					continue
+				}
 				if err = s.claimCategory(ctx, tx, fmt.Sprint(v[0]), fmt.Sprint(v[1]), fmt.Sprint(v[2]), cat); err != nil {
 					break
 				}
-				if historyBodyIsPacked(fmt.Sprint(v[7])) {
-					value, decodeErr := historyBodyDecode(fmt.Sprint(v[7]), func(hash string) (historyBodyBlock, error) {
+				if packed {
+					value, decodeErr := historyBodyDecode(payload, func(hash string) (historyBodyBlock, error) {
 						var block historyBodyBlock
 						e := tx.QueryRowContext(ctx, s.bind("SELECT hash,raw_size,data FROM nn_history_body_blocks WHERE viewer=? AND hash=?"), v[0], hash).Scan(&block.Hash, &block.RawSize, &block.Data)
 						return block, e
@@ -260,6 +371,17 @@ func (s *sqlHistoryRepository) initializeCategoryStorage(ctx context.Context) er
 				if _, err = inserts[cat].ExecContext(ctx, v...); err != nil {
 					break
 				}
+				if verification := verifications[cat]; verification != nil {
+					var matched int
+					err = verification.QueryRowContext(ctx, v[0], v[1], v[2], v[7], v[8]).Scan(&matched)
+					if errors.Is(err, sql.ErrNoRows) {
+						err = errors.New("history migration body verification failed")
+					}
+					if err != nil {
+						break
+					}
+					continue
+				}
 				var body, metadata string
 				err = tx.QueryRowContext(ctx, s.bind("SELECT payload,metadata FROM nn_history_"+cat+"_records WHERE viewer=? AND scope=? AND id=?"), v[0], v[1], v[2]).Scan(&body, &metadata)
 				if err != nil {
@@ -268,6 +390,13 @@ func (s *sqlHistoryRepository) initializeCategoryStorage(ctx context.Context) er
 				if body != fmt.Sprint(v[7]) || metadata != fmt.Sprint(v[8]) {
 					err = errors.New("history migration body verification failed")
 					break
+				}
+			}
+			if err == nil && s.engine == "sqlite" {
+				for _, category := range []string{"text", "image"} {
+					if err = copySQLiteHistoryRows(ctx, tx, category, rawSQLite[category]); err != nil {
+						break
+					}
 				}
 			}
 			if err != nil {

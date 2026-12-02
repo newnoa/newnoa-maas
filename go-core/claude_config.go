@@ -26,6 +26,8 @@ func (c *core) agentPaths(agent string) (string, string, error) {
 	case "pi-agent":
 		paths, journal := c.piPaths()
 		return paths[0], journal, nil
+	case grokAgent:
+		return filepath.Join(c.home, ".grok", "config.toml"), filepath.Join(c.home, ".newnoa", "grok-build-journal.json"), nil
 	case "opencode":
 		return filepath.Join(c.home, ".config", "opencode", "opencode.json"), filepath.Join(c.home, ".newnoa", "opencode-journal.json"), nil
 	case "openclaw":

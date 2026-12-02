@@ -84,6 +84,9 @@ func TestImageGenerationUsesAuthorizedModelAndPreservesUsage(t *testing.T) {
 					case strings.HasSuffix(r.URL.Path, "/authorize"):
 						_, _ = w.Write([]byte(`{"model":"upstream-image"}`))
 					case strings.HasSuffix(r.URL.Path, "/dispatches"):
+						if body["imageRequestedCount"] != float64(2) {
+							t.Errorf("requested count = %v", body["imageRequestedCount"])
+						}
 						if body["inferencePath"] != path {
 							t.Error("wrong authorized image path")
 						}
@@ -118,7 +121,7 @@ func TestImageGenerationUsesAuthorizedModelAndPreservesUsage(t *testing.T) {
 				}))
 				defer api.Close()
 				g := newGateway(api.URL, "internal", "fixture", []string{"127.0.0.1"})
-				payload := map[string]any{"model": "deployment", "prompt": "red circle", "n": 1}
+				payload := map[string]any{"model": "deployment", "prompt": "red circle", "n": 2}
 				if path == "/v1/images/edits" {
 					payload["images"] = []map[string]string{{"image_url": "data:image/png;base64," + imagePNG}}
 				}

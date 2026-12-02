@@ -84,3 +84,45 @@ func TestInferenceCompletionLogsUsageAndFailureWithoutSecrets(t *testing.T) {
 		})
 	}
 }
+
+func TestChatReportsUpstreamRateLimitWithoutProviderDetails(t *testing.T) {
+	for _, tc := range []struct{ hint, forwarded string }{
+		{"3", "3"},
+		{"private upstream account", ""},
+	} {
+		t.Run(tc.hint, func(t *testing.T) {
+			testChatUpstreamRateLimit(t, tc.hint, tc.forwarded)
+		})
+	}
+}
+
+func testChatUpstreamRateLimit(t *testing.T, hint, forwarded string) {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", hint)
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"message":"private upstream account"}}`)
+	}))
+	defer upstream.Close()
+	api := meterFixtureServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/authorize"):
+			io.WriteString(w, `{"model":"fixture","deploymentId":"deployment"}`)
+		case strings.HasSuffix(r.URL.Path, "/dispatches"):
+			json.NewEncoder(w).Encode(map[string]any{"requestId": "request-test", "permit": "fixture", "endpoint": upstream.URL, "pooledCredential": true})
+		default:
+			io.WriteString(w, `{}`)
+		}
+	}))
+	defer api.Close()
+	g := newGateway(api.URL, "internal", "fixture", []string{"127.0.0.1"})
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"fixture","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Authorization", "Bearer ses_fixture")
+	req.Header.Set("X-Api-Key", "nn_fixture")
+	response := httptest.NewRecorder()
+	g.ServeHTTP(response, req)
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != forwarded ||
+		strings.Contains(response.Body.String(), "private upstream account") {
+		t.Fatalf("wrong public response: %d retry-after=%q %s", response.Code, response.Header().Get("Retry-After"), response.Body.String())
+	}
+}

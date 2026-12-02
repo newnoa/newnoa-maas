@@ -77,14 +77,7 @@ func (s *mongoHistoryRepository) Filters(ctx context.Context, viewer string, q h
 		return historyFilterResult{}, err
 	}
 	match := bson.M{"viewer": viewer, "scope": q.Scope, "deleted": false, "bodyPending": bson.M{"$ne": true}}
-	if q.ModelCategory != "" {
-		match["model_category"] = historyStorageLeaf(q.ModelCategory)
-		if q.ModelCategory == "audio" {
-			match["model_type"] = "asr"
-		} else if q.ModelCategory == "text" {
-			match["model_type"] = bson.M{"$ne": "asr"}
-		}
-	}
+	mongoHistoryCategoryFilter(match, q.ModelCategory)
 	if q.KeyID != "" {
 		match["key_id"] = q.KeyID
 	}
@@ -126,4 +119,19 @@ func (s *mongoHistoryRepository) Filters(ctx context.Context, viewer string, q h
 		items = append(items, historyFilterItem{ID: row.ID, Name: row.Name, Prefix: row.Prefix})
 	}
 	return finishHistoryFilters(items, q), cursor.Err()
+}
+
+func mongoHistoryCategoryFilter(filter bson.M, category string) {
+	if category == "" {
+		return
+	}
+	filter["model_category"] = historyStorageLeaf(category)
+	switch category {
+	case "audio":
+		filter["model_type"] = bson.M{"$in": bson.A{"asr", "music"}}
+	case "music", "asr", "video":
+		filter["model_type"] = category
+	case "text":
+		filter["model_type"] = bson.M{"$nin": bson.A{"asr", "music", "video"}}
+	}
 }

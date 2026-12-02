@@ -76,7 +76,7 @@ func (c *core) issueAgentLease(ctx context.Context, m *remoteManager, login, hos
 func (c *core) mintRemoteAgentCredential(ctx context.Context, m *remoteManager, sessionID, agent string, site remoteSiteLaunch) (remoteSiteLaunch, error) {
 	if m == nil || !nodePattern.MatchString(m.hostID) || !nodePattern.MatchString(sessionID) ||
 		!nodePattern.MatchString(site.KeyID) || !nodePattern.MatchString(site.Model) ||
-		!map[string]bool{"codex": true, "claude-cli": true, "pi-agent": true, "openclaw": true, "hermes-agent": true, "opencode": true}[agent] {
+		!map[string]bool{"codex": true, "claude-cli": true, "pi-agent": true, "openclaw": true, "hermes-agent": true, "opencode": true, grokAgent: true}[agent] {
 		return site, errors.New("Remote agent credential binding is incomplete")
 	}
 	m.mu.Lock()
@@ -268,7 +268,7 @@ func (c *core) remoteManagedSelection(agent string) (remoteSiteLaunch, []agentCo
 		return c.remotePiSelection()
 	}
 	var result remoteSiteLaunch
-	if agent != "codex" && agent != "claude-cli" && agent != "hermes-agent" && agent != "openclaw" && agent != "opencode" {
+	if agent != "codex" && agent != "claude-cli" && agent != "hermes-agent" && agent != "openclaw" && agent != "opencode" && agent != grokAgent {
 		return result, nil, errors.New("This executor does not have a verified remote adapter")
 	}
 	path, jpath, err := c.agentPaths(agent)
@@ -290,6 +290,9 @@ func (c *core) remoteManagedSelection(agent string) (remoteSiteLaunch, []agentCo
 		return result, nil, errors.New(remoteSiteConfigurationRequired)
 	}
 	result = remoteSiteLaunch{Model: j.Model, Alias: j.Alias, BaseURL: c.proxyBaseURL(), Home: c.home}
+	if agent == grokAgent {
+		return c.remoteGrokSelection(raw, j, result)
+	}
 	if agent == "opencode" {
 		return c.remoteOpenCodeSelection(raw, j, result)
 	}
@@ -488,7 +491,7 @@ func (c *core) authorizeRemoteSiteSelection(ctx context.Context, session string,
 }
 
 func (c *core) refreshRemoteSiteState(ctx context.Context, m *remoteManager, session string) {
-	for _, agent := range []string{"codex", "claude-cli", "pi-agent", "openclaw", "hermes-agent", "opencode"} {
+	for _, agent := range []string{"codex", "claude-cli", "pi-agent", "openclaw", "hermes-agent", "opencode", grokAgent} {
 		selection, err := c.remoteSiteSelection(ctx, session, agent)
 		m.mu.Lock()
 		identity := ""

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -104,4 +105,70 @@ func TestHostedCoreJavaLive(t *testing.T) {
 		t.Fatalf("real cloud history pending=%d err=%v", pending, err)
 	}
 	t.Logf("HOSTED_JAVA_REQUEST_ID=%s route=core-hosted-direct input=118000 output=2000 cacheWrite=8000 cachedInput=100000 upstreamExecutions=1 cloudHistoryPending=0", requestID)
+}
+
+// Both routes use the real API and isolated mock online suppliers. The policy
+// fixture redirects sockets only inside this test, leaving runtime egress intact.
+func TestHostedModelFailoverJavaLive(t *testing.T) {
+	api := os.Getenv("NEWNOA_HOSTED_FAILOVER_TEST_API")
+	if api == "" {
+		t.Skip("set NEWNOA_HOSTED_FAILOVER_TEST_API/SESSION/KEY/MODEL from the isolated failover fixture")
+	}
+	session, key, model := os.Getenv("NEWNOA_HOSTED_FAILOVER_TEST_SESSION"), os.Getenv("NEWNOA_HOSTED_FAILOVER_TEST_KEY"), os.Getenv("NEWNOA_HOSTED_FAILOVER_TEST_MODEL")
+	if !strings.HasPrefix(session, "ses_") || !validAPIKey(key) || !nodePattern.MatchString(model) {
+		t.Fatal("invalid isolated hosted fixture credentials")
+	}
+	var mu sync.Mutex
+	var attempts []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Model string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error("malformed supplier request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		attempts = append(attempts, body.Model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if body.Model == "fixture-private-primary" {
+			w.WriteHeader(http.StatusPaymentRequired)
+			io.WriteString(w, `{"error":{"type":"insufficient_balance"}}`)
+			return
+		}
+		io.WriteString(w, `{"id":"fixture-completion","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"isolated backup"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3}}`)
+	}))
+	defer upstream.Close()
+	c := newCore(t.TempDir(), "http://127.0.0.1:1")
+	c.control = api
+	c.onlineSupply = fixturePublicPolicy(upstream)
+	c.setProxySession(session)
+	defer c.shutdown()
+	handler := c.withModelFailover(c.hostedInference(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("private hosted request reached the gateway")
+		w.WriteHeader(http.StatusBadGateway)
+	})))
+	idem := "hosted-java-failover-" + randomToken()
+	call := func() *httptest.ResponseRecorder {
+		raw := `{"model":"` + model + `","messages":[{"role":"user","content":"isolated fixture"}]}`
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(raw))
+		r.Header.Set("Authorization", "Bearer "+session)
+		r.Header.Set("X-Api-Key", key)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", idem)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	if response := call(); response.Code != 200 || !strings.Contains(response.Body.String(), "isolated backup") {
+		t.Fatalf("private failover status=%d body=%s", response.Code, response.Body.String())
+	}
+	if response := call(); response.Code != 409 {
+		t.Fatalf("duplicate private failover status=%d body=%s", response.Code, response.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(attempts, ",") != "fixture-private-primary,fixture-private-backup" {
+		t.Fatalf("unexpected supplier attempts %v", attempts)
+	}
 }

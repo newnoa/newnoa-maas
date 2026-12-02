@@ -66,7 +66,7 @@ func (s *mongoHistoryRepository) saveCategory(ctx context.Context, v, scope stri
 		return errors.New("invalid history record")
 	}
 	cat := historyModelCategory(value)
-	if raw, ok := value["modelCategory"]; ok && raw != nil && historyText(raw) != "text" && historyText(raw) != "image" {
+	if !validHistoryRecordCategory(value) {
 		return errors.New("invalid history category")
 	}
 	key := bson.M{"viewer": v, "scope": scope, "id": historyText(value["id"])}

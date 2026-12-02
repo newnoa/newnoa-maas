@@ -20,7 +20,7 @@ func historyInferencePath(path string) bool {
 
 func historyModelType(value string) string {
 	switch value {
-	case "llm", "image", "asr", "decision", "embedding", "reranking", "reranker", "recommendation", "predictive", "world", "other":
+	case "llm", "image", "video", "asr", "music", "decision", "embedding", "reranking", "reranker", "recommendation", "predictive", "world", "other":
 		return value
 	}
 	return ""

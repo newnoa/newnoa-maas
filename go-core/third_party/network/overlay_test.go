@@ -122,6 +122,12 @@ func TestOverlayConfigDoesNotExportHostNetwork(t *testing.T) {
 	if flags["no_tun"] != true || flags["p2p_only"] != true {
 		t.Fatal("unbounded network")
 	}
+	for _, config := range []map[string]any{coord, provider, overlayBase("test", "secret", "consumer")} {
+		flags := config["flags"].(map[string]any)
+		if flags["enable_encryption"] != true || flags["encryption_algorithm"] != "aes-gcm" {
+			t.Fatal("EasyTier peers must use the same authenticated encryption")
+		}
+	}
 	if coord["flags"].(map[string]any)["relay_network_whitelist"] != "" {
 		t.Fatal("coordinator may relay inference")
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -158,6 +159,16 @@ func (p *remoteNativeProvider) finishACPLocked(turn *remoteACPState, m remoteNat
 	}
 	if state == "failed" {
 		err := errors.New("Native ACP executor rejected or failed the turn")
+		if p.agent == "grok" {
+			var failure struct {
+				Data struct {
+					HTTPStatus int `json:"http_status"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(m.Error, &failure) == nil && failure.Data.HTTPStatus == http.StatusPaymentRequired {
+				err = errors.New("Model request rejected (HTTP 402). Check your available points and API key points limit, then retry.")
+			}
+		}
 		if !turn.acknowledged {
 			turn.accepted <- err
 		}
@@ -178,7 +189,7 @@ func (p *remoteNativeProvider) finishACPLocked(turn *remoteACPState, m remoteNat
 }
 
 func remoteACPAgent(agent string) bool {
-	return agent == "openclaw" || agent == "hermes" || agent == "opencode"
+	return agent == "openclaw" || agent == "hermes" || agent == "opencode" || agent == "grok"
 }
 
 func (p *remoteNativeProvider) initializeACP(ctx context.Context, cwd, nativeID string) error {
@@ -197,7 +208,7 @@ func (p *remoteNativeProvider) initializeACP(ctx context.Context, cwd, nativeID 
 	if nativeID != "" {
 		method = "session/resume"
 		params["sessionId"] = nativeID
-		if p.agent == "hermes" || p.agent == "opencode" {
+		if p.agent == "hermes" || p.agent == "opencode" || p.agent == "grok" {
 			method = "session/load"
 		}
 		if p.agent == "openclaw" {
@@ -221,6 +232,12 @@ func (p *remoteNativeProvider) initializeACP(ctx context.Context, cwd, nativeID 
 	}
 	if session.SessionID == "" {
 		session.SessionID = nativeID
+	}
+	if p.agent == "grok" {
+		if session.Models.Current != grokModelSlot || p.siteModel == "" {
+			return errors.New("Grok Build did not select the authorized NewNoa model")
+		}
+		session.Models.Current = p.siteModel
 	}
 	p.mu.Lock()
 	p.nativeID = session.SessionID

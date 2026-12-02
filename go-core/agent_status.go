@@ -18,6 +18,8 @@ func (c *core) detectAgent(agent string) (map[string]any, error) {
 	switch agent {
 	case "", "codex":
 		locationErr = c.checkCodexLocation()
+	case grokAgent:
+		locationErr = c.checkGrokLocation()
 	case "opencode":
 		locationErr = c.checkOpenCodeLocation()
 	case "openclaw":
@@ -60,7 +62,7 @@ func (c *core) detectAgent(agent string) (map[string]any, error) {
 		agent = "codex"
 	}
 	protocol := "responses"
-	if agent == "opencode" || agent == "openclaw" || agent == "hermes-agent" {
+	if agent == "opencode" || agent == "openclaw" || agent == "hermes-agent" || agent == grokAgent {
 		protocol = "chat/completions"
 	}
 	if agent == "claude-cli" || agent == "claude-desktop" {
@@ -95,6 +97,9 @@ func (c *core) detectAgent(agent string) (map[string]any, error) {
 			result["configurationState"] = "recovery_required"
 		} else if j.Model != "" {
 			result["model"] = j.Model
+			if agent == "claude-desktop" {
+				result["alias"] = j.Alias
+			}
 			models := []string{}
 			seen := map[string]bool{}
 			for _, entry := range journalConnections(j) {

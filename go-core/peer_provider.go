@@ -8,12 +8,17 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
+	"os"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -31,7 +36,15 @@ func (n *connector) startPeer(address, advertised string) (func(), string, error
 	if err != nil {
 		return nil, "", err
 	}
-	template := &x509.Certificate{SerialNumber: serial, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "NEWNOA peer"},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		return nil, "", err
@@ -45,7 +58,12 @@ func (n *connector) startPeer(address, advertised string) (func(), string, error
 	if advertised == "" {
 		host, port, _ := net.SplitHostPort(listener.Addr().String())
 		if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
-			host = peerLANAddress()
+			if runtime.GOOS == "android" {
+				n.peerLANFile = os.Getenv("NEWNOA_ANDROID_LAN_IP_FILE")
+				host, _ = phonePeerLANAddress(n.peerLANFile)
+			} else {
+				host = peerLANAddress()
+			}
 		}
 		advertised = "https://" + net.JoinHostPort(host, port)
 	}
@@ -54,6 +72,7 @@ func (n *connector) startPeer(address, advertised string) (func(), string, error
 		return nil, "", err
 	}
 	n.peerURL, n.peerPin, n.peerAddress, n.tunnelSecret = advertised, pin, listener.Addr().String(), randomToken()
+	n.peerCertificateDER = base64.StdEncoding.EncodeToString(der)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" && r.URL.Path == "/peer/ready" && r.URL.RawQuery == "" {
 			n.mu.Lock()
@@ -96,6 +115,44 @@ func (n *connector) startPeer(address, advertised string) (func(), string, error
 		server.Close()
 	}
 	return stop, pin, nil
+}
+
+func (n *connector) publishPeer(epoch int64, state peerNetworkState, overlay bool) error {
+	return n.call(n.ctx, "/connector/"+n.nodeID+"/peer", map[string]any{
+		"epoch": epoch, "url": state.url, "certificateSha256": n.peerPin,
+		"certificateDer": n.peerCertificateDER,
+		"tunnelSecret":   n.tunnelSecret, "overlay": overlay, "cellular": state.cellular,
+	}, nil)
+}
+
+type peerNetworkState struct {
+	url      string
+	cellular bool
+}
+
+func (n *connector) currentPeerNetwork() peerNetworkState {
+	if n.peerLANFile == "" {
+		return peerNetworkState{url: n.peerURL}
+	}
+	_, port, _ := net.SplitHostPort(n.peerAddress)
+	host, cellular := phonePeerLANAddress(n.peerLANFile)
+	return peerNetworkState{url: "https://" + net.JoinHostPort(host, port), cellular: cellular}
+}
+
+func phonePeerLANAddress(path string) (host string, cellular bool) {
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			value := strings.TrimSpace(string(raw))
+			if value == "cellular" {
+				return "127.0.0.1", true
+			}
+			if ip, err := netip.ParseAddr(value); err == nil && ip.Is4() && ip.IsPrivate() {
+				return ip.String(), false
+			}
+		}
+	}
+	return "127.0.0.1", false
 }
 
 // Prefer an active private LAN interface; a loopback advertisement still permits FRP-only use.

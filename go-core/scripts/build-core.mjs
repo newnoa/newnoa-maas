@@ -4,8 +4,12 @@ import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {buildTool,goToolchain} from './build-tools.mjs';
-const version=process.env.NEWNOA_RELEASE_VERSION??'0.4.7';
-if(!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(version))throw new Error('NEWNOA_RELEASE_VERSION must be a numeric SemVer version');
+
+export function releaseVersion(override = '0.5.9') {
+ if(!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(override))throw new Error('NEWNOA_RELEASE_VERSION must be a numeric SemVer version');
+ return override;
+}
+const version=releaseVersion(process.env.NEWNOA_RELEASE_VERSION);
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');mkdirSync(path.join(root,'bin'),{recursive:true});
 const goos={linux:'linux',darwin:'darwin',win32:'windows'}[process.platform];
 const goarch={x64:'amd64',arm64:'arm64'}[process.arch];

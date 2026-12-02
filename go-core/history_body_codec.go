@@ -114,6 +114,10 @@ func historyBodyEncode(value map[string]any) (string, []historyBodyBlock, error)
 }
 
 func historyBodyIsPacked(raw string) bool {
+	// A marker key can be encoded literally or with JSON Unicode escapes.
+	if !strings.Contains(raw, historyBodyMarker) && !strings.Contains(raw, `\u`) {
+		return false
+	}
 	var record map[string]json.RawMessage
 	if json.Unmarshal([]byte(raw), &record) != nil {
 		return false

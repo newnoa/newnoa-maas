@@ -11,6 +11,9 @@ import (
 )
 
 const desktopProfileID = "6e65776e-6f61-4000-8000-000000000001"
+const defaultDesktopModel = "claude-sonnet-newnoa"
+
+var desktopModelAlias = regexp.MustCompile(`^(anthropic/)?claude-(sonnet|opus|haiku|fable)-[a-zA-Z0-9_.-]+$`)
 
 func desktopPathsFor(home, platform string) ([]string, error) {
 	var root string
@@ -60,8 +63,8 @@ func (c *core) previewClaudeDesktop(model, apiKey, alias string) (preview, error
 	if !regexp.MustCompile(`^[a-zA-Z0-9_-]{1,100}$`).MatchString(model) {
 		return preview{}, errors.New("invalid model identifier")
 	}
-	if !regexp.MustCompile(`^(anthropic/)?claude-(sonnet|opus|haiku)-[a-zA-Z0-9_.-]+$`).MatchString(alias) {
-		return preview{}, errors.New("Claude Desktop model mapping must use a claude-sonnet-, claude-opus-, or claude-haiku- model name")
+	if !desktopModelAlias.MatchString(alias) {
+		return preview{}, errors.New("Claude Desktop model mapping must use a claude-sonnet-, claude-opus-, claude-haiku-, or claude-fable- model name")
 	}
 	paths, err := c.desktopPaths()
 	if err != nil {
@@ -85,7 +88,15 @@ func (c *core) previewClaudeDesktop(model, apiKey, alias string) (preview, error
 	for i := 0; i < 2; i++ {
 		docs[i]["deploymentMode"] = json.RawMessage(`"3p"`)
 	}
-	for key, value := range map[string]any{"inferenceProvider": "gateway", "inferenceGatewayBaseUrl": c.proxyBaseURL(), "inferenceGatewayAuthScheme": "bearer", "inferenceGatewayApiKey": apiKey, "disableDeploymentModeChooser": true, "inferenceModels": []string{alias}} {
+	for key, value := range map[string]any{
+		"inferenceProvider":            "gateway",
+		"inferenceGatewayBaseUrl":      c.proxyBaseURL(),
+		"inferenceGatewayAuthScheme":   "bearer",
+		"inferenceGatewayApiKey":       apiKey,
+		"disableDeploymentModeChooser": true,
+		"inferenceModels":              []string{alias},
+		"modelDiscoveryEnabled":        false,
+	} {
 		docs[2][key], _ = json.Marshal(value)
 	}
 	entries := []map[string]json.RawMessage{}

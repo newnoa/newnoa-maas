@@ -7,23 +7,41 @@ import (
 	"errors"
 	"github.com/google/uuid"
 	peernet "github.com/newnoa/newnoa-maas/go-server/network"
+	"github.com/newnoa/newnoa-maas/go-server/network/geminiprotocol"
 	"github.com/newnoa/newnoa-maas/go-server/network/metering"
 	"io"
 	"log"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type hostedModel struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Model     string `json:"model"`
-	ModelType string `json:"modelType"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Model          string `json:"model"`
+	ModelType      string `json:"modelType"`
+	ContextWindow  int    `json:"contextWindow"`
+	CallableID     string `json:"callableId"`
+	InferencePath  string `json:"inferencePath"`
+	Revision       int64  `json:"revision"`
+	SupportsImages bool   `json:"supportsImages"`
+	SupportsAudio  bool   `json:"supportsAudio"`
+	SupportsVideo  bool   `json:"supportsVideo"`
+}
+
+func (m hostedModel) withContextWindow(row map[string]any) map[string]any {
+	if m.ContextWindow > 0 {
+		row["context_length"] = m.ContextWindow
+		row["context_window"] = m.ContextWindow
+	}
+	return row
 }
 
 var hostedReportToken = regexp.MustCompile(`^hreport_[a-zA-Z0-9_-]{40,90}$`)
@@ -36,6 +54,7 @@ type hostedDispatch struct {
 	ReportToken         string          `json:"reportToken"`
 	Model               string          `json:"model"`
 	ModelType           string          `json:"modelType"`
+	InferencePath       string          `json:"inferencePath"`
 	Endpoint            string          `json:"endpoint"`
 	APIKey              string          `json:"apiKey"`
 	Revision            int64           `json:"revision"`
@@ -88,7 +107,11 @@ func hostedControlAt(ctx context.Context, control, path, authorization, key stri
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return &hostedControlHTTPError{status: response.StatusCode}
+		return &hostedControlHTTPError{
+			status: response.StatusCode,
+			pointsDenied: response.StatusCode == http.StatusPaymentRequired &&
+				uuid.Validate(response.Header.Get("X-Newnoa-Diagnostic-Id")) == nil,
+		}
 	}
 	if result != nil {
 		raw, readErr := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
@@ -111,6 +134,9 @@ func (c *core) hostedModels(r *http.Request) ([]hostedModel, error) {
 	return models, err
 }
 func hostedRequestedModel(r *http.Request, raw []byte) string {
+	if gemini, ok := peernet.ParseGeminiRequest(r.Method, r.URL); ok && gemini.IsInference() {
+		return gemini.Model
+	}
 	media, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if media == "multipart/form-data" {
 		reader := multipart.NewReader(bytes.NewReader(raw), params["boundary"])
@@ -135,11 +161,13 @@ func hostedRequestedModel(r *http.Request, raw []byte) string {
 }
 func (c *core) hostedInference(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gemini, isGemini := peernet.ParseGeminiRequest(r.Method, r.URL)
 		if r.Header.Get("X-Api-Key") == "" && !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ses_") {
 			r = r.Clone(r.Context())
 			c.attachProxySession(r)
 		}
-		eligible := strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ses_") && r.Header.Get("X-Api-Key") != "" && r.URL.RawQuery == ""
+		eligible := strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ses_") && r.Header.Get("X-Api-Key") != "" &&
+			(r.URL.RawQuery == "" || isGemini)
 		if !eligible {
 			next.ServeHTTP(w, r)
 			return
@@ -148,6 +176,10 @@ func (c *core) hostedInference(next http.Handler) http.Handler {
 		current, sessionCtx := c.proxySession, c.proxySessionContext
 		c.proxySessionMu.RUnlock()
 		if sessionCtx != nil && r.Header.Get("Authorization") != "Bearer "+current {
+			if isGemini {
+				peernet.WriteGeminiError(w, http.StatusUnauthorized, "Core account session changed")
+				return
+			}
 			historyRejectBeforeAuthorization(w, "Core account session changed", 401)
 			return
 		}
@@ -158,10 +190,24 @@ func (c *core) hostedInference(next http.Handler) http.Handler {
 			defer cancel()
 			r = r.WithContext(ctx)
 		}
+		if isGemini && !gemini.IsInference() {
+			models, err := c.hostedModels(r)
+			if err != nil {
+				writeHostedGeminiDiscoveryError(w, err)
+				return
+			}
+			serveHostedGeminiCatalog(w, r, gemini, models, next)
+			return
+		}
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
 			models, err := c.hostedModels(r)
 			if err != nil {
-				http.Error(w, "hosted model authorization unavailable", 502)
+				status := http.StatusBadGateway
+				var rejected *hostedControlHTTPError
+				if errors.As(err, &rejected) && (rejected.status == http.StatusUnauthorized || rejected.status == http.StatusForbidden) {
+					status = rejected.status
+				}
+				http.Error(w, "hosted model authorization unavailable", status)
 				return
 			}
 			if len(models) == 0 {
@@ -185,7 +231,7 @@ func (c *core) hostedInference(next http.Handler) http.Handler {
 			}
 			for _, model := range models {
 				if nodePattern.MatchString(model.ID) && !seen[model.ID] {
-					listing.Data = append(listing.Data, map[string]any{"id": model.ID, "object": "model", "owned_by": "private", "name": model.Name, "model": model.Model, "modelType": model.ModelType})
+					listing.Data = append(listing.Data, model.withContextWindow(map[string]any{"id": model.ID, "object": "model", "owned_by": "private", "name": model.Name, "model": model.Model, "modelType": model.ModelType}))
 					seen[model.ID] = true
 				}
 			}
@@ -194,12 +240,16 @@ func (c *core) hostedInference(next http.Handler) http.Handler {
 			json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": listing.Data})
 			return
 		}
-		if r.Method != http.MethodPost || !historyInferencePath(r.URL.Path) {
+		if r.Method != http.MethodPost || !(historyInferencePath(r.URL.Path) || gemini.IsInference()) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		raw, err := readInferenceBody(r)
 		if err != nil {
+			if isGemini {
+				peernet.WriteGeminiError(w, http.StatusRequestEntityTooLarge, "Request too large")
+				return
+			}
 			http.Error(w, "request too large", 413)
 			return
 		}
@@ -210,11 +260,24 @@ func (c *core) hostedInference(next http.Handler) http.Handler {
 		}
 		models, err := c.hostedModels(r)
 		if err != nil {
+			if isGemini {
+				writeHostedGeminiDiscoveryError(w, err)
+				return
+			}
 			historyRejectBeforeAuthorization(w, "hosted model authorization unavailable", 502)
 			return
 		}
 		for _, target := range models {
 			if target.ID == model {
+				if isGemini {
+					route := target.geminiRoute()
+					if route.protocol == "" {
+						peernet.WriteGeminiError(w, http.StatusNotFound, "Gemini model unavailable")
+						return
+					}
+					c.executeHosted(w, r, model, raw, route)
+					return
+				}
 				c.executeHosted(w, r, model, raw)
 				return
 			}
@@ -384,7 +447,42 @@ func (c *core) startHostedSync(h *chatHistory) {
 		}
 	}()
 }
-func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model string, raw []byte) {
+func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model string, raw []byte, authorized ...hostedGeminiRoute) {
+	gemini, _ := peernet.ParseGeminiRequest(r.Method, r.URL)
+	geminiInference := gemini.IsInference()
+	fail := func(status int, message string) {
+		if geminiInference {
+			peernet.WriteGeminiError(w, status, message)
+			return
+		}
+		http.Error(w, message, status)
+	}
+	protocol := r.URL.Path
+	encoded := raw
+	stream := false
+	if geminiInference {
+		if len(authorized) != 1 || authorized[0].protocol == "" || authorized[0].model == "" || authorized[0].revision < 1 {
+			fail(http.StatusBadGateway, "Hosted model authorization response invalid")
+			return
+		}
+		contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if !strings.EqualFold(contentType, "application/json") {
+			fail(http.StatusUnsupportedMediaType, "JSON required")
+			return
+		}
+		var err error
+		encoded, err = authorized[0].prepare(gemini, raw)
+		if err != nil {
+			fail(http.StatusBadRequest, err.Error())
+			return
+		}
+		if int64(len(encoded)) > inferenceRequestLimit(r.URL.Path) {
+			fail(http.StatusRequestEntityTooLarge, "Request too large after model conversion")
+			return
+		}
+		protocol = authorized[0].protocol
+		stream = gemini.Operation == peernet.GeminiStreamGenerateContent
+	}
 	if isImagePath(r.URL.Path) && validateImageRequest(r.URL.Path, raw) != nil {
 		http.Error(w, "invalid image generation request", http.StatusBadRequest)
 		return
@@ -396,7 +494,7 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 	if !c.publicStateless {
 		h, err = c.historyStore()
 		if err != nil {
-			http.Error(w, "hosted usage storage unavailable", 503)
+			fail(http.StatusServiceUnavailable, "hosted usage storage unavailable")
 			return
 		}
 	}
@@ -404,10 +502,17 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 		ID string `json:"id"`
 	}
 	if !c.publicStateless && (historyRemote(ctx, c.control, "/me", r.Header.Get("Authorization"), nil, &account) != nil || !nodePattern.MatchString(account.ID)) {
-		historyRejectBeforeAuthorization(w, "hosted account unavailable", 401)
+		if geminiInference {
+			fail(http.StatusUnauthorized, "hosted account unavailable")
+		} else {
+			historyRejectBeforeAuthorization(w, "hosted account unavailable", 401)
+		}
 		return
 	}
 	prefix := "POST " + r.URL.Path + "\n"
+	if geminiInference {
+		prefix = "POST " + r.URL.RequestURI() + "\n"
+	}
 	if r.URL.Path == "/v1/audio/transcriptions" {
 		prefix += r.Header.Get("Content-Type") + "\n"
 	}
@@ -422,10 +527,13 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 	}
 	attemptID, attemptErr := uuid.NewRandom()
 	if attemptErr != nil {
-		http.Error(w, "hosted admission unavailable; request was not replayed", http.StatusBadGateway)
+		fail(http.StatusBadGateway, "hosted admission unavailable; request was not replayed")
 		return
 	}
-	params := map[string]any{"attemptId": attemptID.String(), "model": model, "inferencePath": r.URL.Path, "bodyDigest": hash(append([]byte(prefix), raw...))}
+	params := map[string]any{"attemptId": attemptID.String(), "model": model, "inferencePath": protocol, "bodyDigest": hash(append([]byte(prefix), raw...))}
+	if geminiInference {
+		params["ingressProtocol"] = peernet.GeminiModelsPath
+	}
 	var metadataBody map[string]any
 	json.Unmarshal(raw, &metadataBody)
 	for key, value := range peernet.CallMetadata(r, metadataBody) {
@@ -433,6 +541,15 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 	}
 	if key := r.Header.Get("Idempotency-Key"); key != "" {
 		params["idempotencyKey"] = key
+		if nonce := failoverNonce(ctx); nonce != "" && !c.publicStateless {
+			path, variant := r.URL.Path, beta
+			if geminiInference {
+				path, variant = peernet.GeminiModelsPath, strconv.Itoa(int(gemini.Operation))
+			}
+			if payload := peernet.ModelFailoverPayloadHash(path, variant, raw); payload != "" {
+				params["failoverNonce"], params["failoverPayloadHash"] = nonce, payload
+			}
+		}
 	}
 	var d hostedDispatch
 	// Admission may already have entered execution even when its response is lost. Never fall back.
@@ -445,20 +562,43 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 	admission := newHostedAdmissionCaller(c, ctx, r.Header.Get("Authorization"), r.Header.Get("X-Api-Key"), params)
 	err = admission.create(ctx, params, &d)
 	if err != nil {
+		var rejection *hostedControlHTTPError
+		if ctx.Value(failoverAttemptContext{}) != nil && errors.As(err, &rejection) {
+			if params["failoverNonce"] != nil && rejection.status == http.StatusConflict {
+				fail(http.StatusConflict, "Request already exists; inference will not be replayed")
+				return
+			}
+			if rejection.pointsDenied || rejection.status == http.StatusTooManyRequests {
+				reason := "concurrency"
+				if rejection.pointsDenied {
+					reason = "points"
+				}
+				markFailoverRejection(ctx, w, reason)
+				fail(rejection.status, http.StatusText(rejection.status))
+				return
+			}
+		}
 		if !explicitHostedRejection(err) && admission.abort(ctx) != nil {
 			log.Printf("hosted_admission_abort_pending")
 		}
-		http.Error(w, "hosted admission outcome unknown; request was not replayed", 502)
+		if geminiInference {
+			if status := hostedGeminiRejection(err); status != 0 {
+				fail(status, http.StatusText(status))
+				return
+			}
+		}
+		fail(http.StatusBadGateway, "hosted admission outcome unknown; request was not replayed")
 		return
 	}
 	if c.publicStateless {
 		account.ID = d.AccountID
 	}
-	if !nodePattern.MatchString(account.ID) || d.AccountID != account.ID || !nodePattern.MatchString(d.KeyID) || !nodePattern.MatchString(d.RequestID) || !hostedReportToken.MatchString(d.ReportToken) || d.Model == "" || len(d.Model) > 200 || d.Revision < 1 || strings.ContainsAny(d.APIKey, "\r\n") || len(d.APIKey) > 4096 {
+	if !nodePattern.MatchString(account.ID) || d.AccountID != account.ID || !nodePattern.MatchString(d.KeyID) || !nodePattern.MatchString(d.RequestID) || !hostedReportToken.MatchString(d.ReportToken) || d.Model == "" || len(d.Model) > 200 || d.Revision < 1 || strings.ContainsAny(d.APIKey, "\r\n") || len(d.APIKey) > 4096 ||
+		geminiInference && (d.InferencePath != protocol || d.Model != authorized[0].model || d.Revision != authorized[0].revision) {
 		if admission.abort(ctx) != nil {
 			log.Printf("hosted_admission_abort_pending")
 		}
-		http.Error(w, "hosted admission response invalid; request was not replayed", 502)
+		fail(http.StatusBadGateway, "hosted admission response invalid; request was not replayed")
 		return
 	}
 	d.DeploymentID = model
@@ -473,7 +613,7 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 		err = c.beginHosted(h, account.ID, d, report)
 	}
 	if err != nil {
-		http.Error(w, "hosted request already admitted or storage unavailable; request was not replayed", 503)
+		fail(http.StatusServiceUnavailable, "hosted request already admitted or storage unavailable; request was not replayed")
 		return
 	}
 	w.Header().Set("X-Newnoa-Request", d.RequestID)
@@ -482,6 +622,14 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 	w.Header().Set("X-Newnoa-Model-Type", d.ModelType)
 	w.Header().Set("X-Newnoa-Usage", "pending")
 	defer func() {
+		confirmedRefusal := false
+		if report.FailoverRefusal != "" {
+			defer func() {
+				if capture, ok := w.(*failoverCapture); ok && !confirmedRefusal {
+					capture.reason = ""
+				}
+			}()
+		}
 		if meter != nil && len(meter.pending) > 0 {
 			retryCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 			if recoveryErr := meter.recoverCheckpoint(retryCtx, c, h, account.ID, d, &report); recoveryErr != nil {
@@ -520,6 +668,17 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 		} else if saveErr := c.completeHosted(h, account.ID, d, report); saveErr == nil {
 			finishCtx, stop := context.WithTimeout(context.Background(), 12*time.Second)
 			defer stop()
+			if report.FailoverRefusal != "" && len(report.PendingMeter) == 0 {
+				var ack struct {
+					Finalized        bool `json:"finalized"`
+					FailoverRecorded bool `json:"failoverRecorded"`
+				}
+				if c.hostedRemote(finishCtx, "/dispatches/"+d.RequestID+"/finish", "Bearer "+d.ReportToken, "", hostedUsagePayload(report), &ack) == nil && ack.Finalized {
+					h.db.Exec("DELETE FROM hosted_usage_outbox WHERE request_id=? AND account=?", d.RequestID, account.ID)
+					confirmedRefusal = ack.FailoverRecorded
+					return
+				}
+			}
 			c.flushHosted(finishCtx, h)
 		} else {
 			log.Printf("hosted_completion_storage_failed request=%s", d.RequestID)
@@ -529,26 +688,43 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 	ctx, cancel, deadlineErr := executionContext(ctx, d.ExecutionDeadlineAt, time.Now())
 	if deadlineErr != nil {
 		report.Status = "failed"
-		http.Error(w, "hosted execution deadline invalid; request was not replayed", http.StatusBadGateway)
+		fail(http.StatusBadGateway, "hosted execution deadline invalid; request was not replayed")
 		return
 	}
 	defer cancel()
 	base, err := policy.endpoint(d.Endpoint)
 	if err != nil {
 		report.Status = "failed"
-		http.Error(w, "hosted upstream address invalid", 502)
+		fail(http.StatusBadGateway, "hosted upstream address invalid")
 		return
 	}
-	base.Path = modelServiceBase(base.Path)
-	if !strings.HasSuffix(base.Path, "/v1") {
-		base.Path += "/v1"
+	var endpoint string
+	if protocol == peernet.GeminiModelsPath {
+		target, ok := peernet.GeminiGenerateTarget(d.Model, stream)
+		if !ok {
+			report.Status = "failed"
+			fail(http.StatusBadGateway, "Invalid Gemini upstream model")
+			return
+		}
+		endpoint, err = peernet.GeminiUpstreamURL(base.String(), target)
+		if err != nil {
+			report.Status = "failed"
+			fail(http.StatusBadGateway, "Invalid Gemini upstream endpoint")
+			return
+		}
+	} else {
+		base.Path = modelServiceBase(base.Path)
+		if !strings.HasSuffix(base.Path, "/v1") {
+			base.Path += "/v1"
+		}
+		base.Path += strings.TrimPrefix(protocol, "/v1")
+		base.RawPath = ""
+		endpoint = base.String()
 	}
-	base.Path += strings.TrimPrefix(r.URL.Path, "/v1")
-	base.RawPath = ""
-	encoded := raw
 	contentType := r.Header.Get("Content-Type")
-	stream := false
-	if r.URL.Path == "/v1/audio/transcriptions" {
+	if geminiInference {
+		contentType = "application/json"
+	} else if protocol == "/v1/audio/transcriptions" {
 		encoded, contentType, err = replaceTranscriptionModel(raw, contentType, d.Model)
 	} else {
 		var body map[string]json.RawMessage
@@ -557,11 +733,11 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 		} else {
 			body["model"], _ = json.Marshal(d.Model)
 			stream = bytes.Equal(bytes.TrimSpace(body["stream"]), []byte("true"))
-			if stream && r.URL.Path == "/v1/chat/completions" {
+			if stream && protocol == "/v1/chat/completions" {
 				options := map[string]json.RawMessage{}
 				if rawOptions := body["stream_options"]; len(rawOptions) > 0 && (json.Unmarshal(rawOptions, &options) != nil || options == nil) {
 					report.Status = "failed"
-					http.Error(w, "invalid stream options", 400)
+					fail(http.StatusBadRequest, "invalid stream options")
 					return
 				}
 				options["include_usage"] = json.RawMessage("true")
@@ -572,35 +748,47 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 	}
 	if err != nil {
 		report.Status = "failed"
-		http.Error(w, "invalid hosted request", 400)
+		fail(http.StatusBadRequest, "invalid hosted request")
 		return
 	}
-	up, err := http.NewRequestWithContext(ctx, http.MethodPost, base.String(), bytes.NewReader(encoded))
+	up, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		report.Status = "failed"
-		http.Error(w, "hosted request invalid", 502)
+		fail(http.StatusBadGateway, "hosted request invalid")
 		return
 	}
 	up.GetBody = nil
 	up.Header.Set("Content-Type", contentType)
-	if r.URL.Path == "/v1/messages" {
+	switch protocol {
+	case peernet.GeminiModelsPath:
+		up.Header.Set("X-Goog-Api-Key", d.APIKey)
+	case "/v1/messages":
 		up.Header.Set("X-Api-Key", d.APIKey)
 		up.Header.Set("Anthropic-Version", "2023-06-01")
 		if beta != "" {
 			up.Header.Set("Anthropic-Beta", beta)
 		}
-	} else {
+	default:
 		up.Header.Set("Authorization", "Bearer "+d.APIKey)
 	}
 	var meterErr error
-	meter, meterErr = newHostedMeter(d.Model, r.URL.Path, encoded)
+	meterRequest := encoded
+	if geminiInference {
+		// Report supplier usage. Gemini may carry inline media whose Base64 is not text input.
+		meterRequest = nil
+	}
+	meter, meterErr = newHostedMeter(d.Model, protocol, meterRequest)
 	if meterErr != nil {
 		report.Status = "failed"
-		http.Error(w, "hosted observation unavailable", http.StatusBadGateway)
+		fail(http.StatusBadGateway, "hosted observation unavailable")
 		return
 	}
+	if geminiInference && meter.text != nil {
+		meter.text.ReportedUsageOnly()
+		meter.text.AllowResponsesOutputLimit()
+	}
 	if err = meter.checkpoint(ctx, c, h, account.ID, d, &report); err != nil {
-		http.Error(w, "hosted checkpoint unavailable; request was not replayed", http.StatusServiceUnavailable)
+		fail(http.StatusServiceUnavailable, "hosted checkpoint unavailable; request was not replayed")
 		return
 	}
 	client := policy.client(0) // the API absolute deadline owns both header and body waits
@@ -609,8 +797,19 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 	if err != nil {
 		if r.Context().Err() != nil {
 			report.Status = "cancelled"
+		} else if ctx.Value(failoverAttemptContext{}) != nil && d.ModelType == "llm" {
+			var transport *net.OpError
+			if errors.As(err, &transport) && transport.Op == "dial" {
+				report.Status = "failed"
+				if params["failoverNonce"] != nil {
+					report.FailoverRefusal = "unavailable"
+				}
+				markFailoverRejection(ctx, w, "unavailable")
+				fail(http.StatusBadGateway, "Hosted upstream unavailable")
+				return
+			}
 		}
-		http.Error(w, "hosted execution outcome unknown; request was not replayed", 502)
+		fail(http.StatusBadGateway, "hosted execution outcome unknown; request was not replayed")
 		return
 	}
 	defer func() {
@@ -629,11 +828,24 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 	}
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
 		report.Status = "failed"
-		http.Error(w, "hosted upstream redirect rejected", 502)
+		fail(http.StatusBadGateway, "hosted upstream redirect rejected")
 		return
 	}
 	if response.StatusCode >= 400 {
 		report.Status = "failed"
+		if ctx.Value(failoverAttemptContext{}) != nil && d.ModelType == "llm" {
+			switch response.StatusCode {
+			case http.StatusPaymentRequired, http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
+				failure, readErr := io.ReadAll(io.LimitReader(response.Body, peernet.ModelFailoverErrorLimit+1))
+				if readErr == nil {
+					reason := peernet.ModelFailoverUpstream(response.StatusCode, response.Header, failure)
+					if params["failoverNonce"] != nil {
+						report.FailoverRefusal = reason
+					}
+					markFailoverRejection(ctx, w, reason)
+				}
+			}
+		}
 		if isImagePath(r.URL.Path) {
 			failure, readErr := io.ReadAll(io.LimitReader(response.Body, 8193))
 			if readErr == nil && len(failure) <= 8192 {
@@ -652,18 +864,18 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 		if response.StatusCode == http.StatusTooManyRequests {
 			status = http.StatusTooManyRequests
 		}
-		http.Error(w, "hosted upstream request failed", status)
+		fail(status, "hosted upstream request failed")
 		return
 	}
-	responseBody, actualStream, responseErr := hostedResponseReader(response, r.URL.Path, stream)
-	if responseErr != nil {
-		if errors.Is(responseErr, errHostedResponseInvalid) {
+	responseBody, actualStream, responseErr := hostedResponseReader(response, protocol, stream)
+	if responseErr != nil || geminiInference && stream != actualStream {
+		if responseErr == nil || errors.Is(responseErr, errHostedResponseInvalid) {
 			report.Status = "failed"
 		}
 		if r.Context().Err() != nil {
 			report.Status = "cancelled"
 		}
-		http.Error(w, "Hosted upstream response failed", http.StatusBadGateway)
+		fail(http.StatusBadGateway, "Hosted upstream response failed")
 		return
 	}
 	stream = actualStream
@@ -674,8 +886,16 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 		}
 	}
 	capture := newUsageCapture(stream)
-	capture.protocol = r.URL.Path
-	filter := hostedSSEFilter{protocol: r.URL.Path}
+	capture.protocol = protocol
+	filter := hostedSSEFilter{protocol: protocol}
+	var geminiBridge *geminiprotocol.SSEBridge
+	if geminiInference && stream && protocol != peernet.GeminiModelsPath {
+		geminiBridge, err = geminiprotocol.NewSSEBridge(protocol, gemini.Model)
+		if err != nil {
+			fail(http.StatusBadGateway, "Hosted protocol conversion unavailable")
+			return
+		}
+	}
 	buffer := make([]byte, 32768)
 	complete := false
 	started := false
@@ -686,7 +906,9 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 		var observeErr error
 		if n > 0 {
 			timing.Observe(buffer[:n], stream, time.Now())
-			capture.feed(buffer[:n])
+			if !geminiInference {
+				capture.feed(buffer[:n])
+			}
 			output, observeErr = meter.feed(buffer[:n])
 		}
 		if readErr == io.EOF && observeErr == nil {
@@ -701,9 +923,27 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 					report.Status = "cancelled"
 				}
 				if !started {
-					http.Error(w, "hosted checkpoint unavailable", http.StatusServiceUnavailable)
+					fail(http.StatusServiceUnavailable, "hosted checkpoint unavailable")
 				}
 				break
+			}
+		}
+		if geminiInference && observeErr == nil {
+			switch {
+			case geminiBridge != nil:
+				output, observeErr = geminiBridge.Feed(output, false)
+				if observeErr == nil && readErr == io.EOF {
+					tail, finishErr := geminiBridge.Feed(nil, true)
+					output = append(output, tail...)
+					if finishErr != nil {
+						observeErr = metering.ErrTruncated
+					}
+				}
+			case !stream && len(output) > 0 && protocol != peernet.GeminiModelsPath:
+				output, observeErr = geminiprotocol.TranslateResponse(output, protocol, gemini.Model)
+			}
+			if observeErr == nil && readErr != nil && readErr != io.EOF && r.Context().Err() == nil {
+				observeErr = metering.ErrTruncated
 			}
 		}
 		if observeErr != nil {
@@ -712,11 +952,21 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 			if stream {
 				// Only a fixed protocol error may be returned after an invalid event;
 				// never release unvalidated/truncated provider bytes.
-				output = filter.failure()
+				if geminiInference {
+					if started {
+						output = hostedGeminiStreamError()
+					}
+					filter.failed = true
+				} else {
+					output = filter.failure()
+				}
+				filter.uncertain = errors.Is(observeErr, metering.ErrTruncated)
+			} else if geminiInference {
+				filter.failed = true
 				filter.uncertain = errors.Is(observeErr, metering.ErrTruncated)
 			}
 		}
-		if stream && observeErr == nil {
+		if stream && observeErr == nil && !geminiInference {
 			output = filter.feed(output)
 			if readErr == io.EOF {
 				output = append(output, filter.finish()...)
@@ -749,10 +999,20 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 			break
 		}
 	}
-	capture.counts()
+	validCompletion := true
+	if geminiInference {
+		if geminiBridge != nil {
+			validCompletion = geminiBridge.Complete()
+		} else if protocol == peernet.GeminiModelsPath {
+			validCompletion = meter.native.Terminal
+		}
+	} else {
+		capture.counts()
+		validCompletion = !stream || capture.completed && !capture.invalid
+	}
 	if response.StatusCode >= 400 || capture.invalid || filter.failed && !filter.uncertain {
 		report.Status = "failed"
-	} else if complete && (!stream || capture.completed && !capture.invalid) {
+	} else if complete && validCompletion {
 		report.Status = "succeeded"
 		report.TransportConfirmed = true
 	} else if r.Context().Err() != nil {
@@ -762,7 +1022,7 @@ func (c *core) executeHosted(w http.ResponseWriter, r *http.Request, model strin
 		w.WriteHeader(response.StatusCode)
 	}
 	if !started && observationFailed {
-		http.Error(w, "Hosted upstream response failed", http.StatusBadGateway)
+		fail(http.StatusBadGateway, "Hosted upstream response failed")
 	}
 }
 
@@ -776,6 +1036,9 @@ func (h *chatHistory) hostedPending(account, requestID string) bool {
 
 func hostedUsagePayload(report usageReport) map[string]any {
 	payload := map[string]any{"status": report.Status, "transportConfirmed": report.TransportConfirmed}
+	if report.FailoverRefusal != "" {
+		payload["failoverRefusal"] = report.FailoverRefusal
+	}
 	if report.ImageUsage != nil {
 		payload["imageUsage"] = report.ImageUsage
 	}

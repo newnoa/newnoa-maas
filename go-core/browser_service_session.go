@@ -22,6 +22,7 @@ import (
 const serviceCookie = "newnoa_core_session"
 
 type dockerSessionState struct {
+	Control          string         `json:"controlOrigin,omitempty"`
 	SessionID        string         `json:"sessionId"`
 	Token            string         `json:"token"`
 	RefreshToken     string         `json:"refreshToken"`
@@ -80,6 +81,9 @@ func (s *dockerServiceSession) load() error {
 	return nil
 }
 func (s *dockerServiceSession) valid(state dockerSessionState) bool {
+	if state.Control != "" && state.Control != s.control && state.Control != s.editionControl("domestic") && state.Control != s.editionControl("overseas") {
+		return false
+	}
 	id, _ := state.Account["id"].(string)
 	return nodePattern.MatchString(state.SessionID) && nodePattern.MatchString(id) && state.Account["role"] == "user" && strings.HasPrefix(state.Token, "ses_") && len(state.Token) == 47 && strings.HasPrefix(state.RefreshToken, "ref_") && len(state.RefreshToken) == 47 && !state.ExpiresAt.IsZero()
 }
@@ -109,6 +113,25 @@ func (s *dockerServiceSession) bind() {
 	}
 }
 func (s *dockerServiceSession) call(ctx context.Context, method, path, token string, body any, out any) error {
+	return s.callAt(ctx, s.state.Control, method, path, token, body, out)
+}
+
+func (s *dockerServiceSession) editionControl(edition string) string {
+	for _, prefix := range []string{"https://api.newnoa.", "https://sit-api.newnoa.", "https://dev-api.newnoa."} {
+		if s.control == prefix+"com" || s.control == prefix+"ai" {
+			if edition == "overseas" {
+				return prefix + "ai"
+			}
+			return prefix + "com"
+		}
+	}
+	return s.control
+}
+
+func (s *dockerServiceSession) callAt(ctx context.Context, origin, method, path, token string, body any, out any) error {
+	if origin == "" {
+		origin = s.control
+	}
 	var raw []byte
 	var err error
 	if body != nil {
@@ -117,7 +140,7 @@ func (s *dockerServiceSession) call(ctx context.Context, method, path, token str
 			return err
 		}
 	}
-	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(s.control, "/")+"/api/v1"+path, bytes.NewReader(raw))
+	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(origin, "/")+"/api/v1"+path, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
@@ -188,6 +211,7 @@ func (s *dockerServiceSession) current(ctx context.Context) (dockerSessionState,
 			return dockerSessionState{}, errors.New("service identity changed during refresh")
 		}
 		previous := s.state
+		next.Control = previous.Control
 		next.CookieHash = previous.CookieHash
 		next.AckOperation = operation
 		s.state = next
@@ -266,8 +290,19 @@ func (s *dockerServiceSession) handler() http.Handler {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			var next dockerSessionState
-			if err := s.call(r.Context(), "POST", "/auth/service-sessions", token, nil, &next); err != nil {
+			edition := r.Header.Get("X-Newnoa-Edition")
+			origin := s.control
+			if edition == "domestic" || edition == "overseas" {
+				origin = s.editionControl(edition)
+			}
+			if err := s.callAt(r.Context(), origin, "POST", "/auth/service-sessions", token, nil, &next); err != nil {
 				accountError(w, r, 401, err.Error())
+				return
+			}
+			next.Control = origin
+			if (edition == "domestic" || edition == "overseas") && next.Account["edition"] != edition {
+				_ = s.revoke(r.Context(), next)
+				accountError(w, r, 403, "Service session edition does not match")
 				return
 			}
 			if !s.valid(next) {
@@ -281,7 +316,7 @@ func (s *dockerServiceSession) handler() http.Handler {
 					return
 				}
 			}
-			if err := s.account.authenticate(r, next.Token, s.control); err != nil {
+			if err := s.account.authenticate(r, next.Token, origin); err != nil {
 				_ = s.revoke(r.Context(), next)
 				accountError(w, r, 503, "Local account switch failed")
 				return
@@ -405,5 +440,5 @@ func serviceOperationID() string {
 }
 
 func (s *dockerServiceSession) revoke(ctx context.Context, state dockerSessionState) error {
-	return s.call(ctx, "POST", "/auth/service-sessions/revoke", "", map[string]any{"sessionId": state.SessionID, "refreshToken": state.RefreshToken}, nil)
+	return s.callAt(ctx, state.Control, "POST", "/auth/service-sessions/revoke", "", map[string]any{"sessionId": state.SessionID, "refreshToken": state.RefreshToken}, nil)
 }

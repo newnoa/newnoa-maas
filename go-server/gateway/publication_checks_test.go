@@ -138,14 +138,32 @@ func TestPublicationWorkerClaimsAndReportsWithoutReturningGeneratedContent(t *te
 	var reportAttempts atomic.Int32
 	var upstreamCalls atomic.Int32
 	reported := make(chan map[string]any, 1)
+	modelClaim := make(chan map[string]int, 1)
+	allowPublication := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls.Add(1)
+		select {
+		case <-allowPublication:
+		case <-r.Context().Done():
+			return
+		}
 		_, _ = io.WriteString(w, `{"data":[{"url":"https://images.example/private-result.png?token=secret"}]}`)
 	}))
 	defer upstream.Close()
 	api := meterFixtureServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/internal/model-checks/claim":
+			var capacity struct {
+				Limit      int `json:"limit"`
+				SpeedSlots int `json:"speedSlots"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&capacity); err != nil {
+				t.Error("invalid model claim payload")
+			}
+			select {
+			case modelClaim <- map[string]int{"limit": capacity.Limit, "speedSlots": capacity.SpeedSlots}:
+			default:
+			}
 			_, _ = io.WriteString(w, `[]`)
 		case "/api/v1/internal/publication-checks/claim":
 			if claimed.CompareAndSwap(false, true) {
@@ -175,6 +193,15 @@ func TestPublicationWorkerClaimsAndReportsWithoutReturningGeneratedContent(t *te
 	g := newGateway(api.URL, "internal-platform", "fixture", []string{"127.0.0.1"})
 	done := make(chan struct{})
 	go func() { defer close(done); g.runModelChecks(ctx) }()
+	select {
+	case offered := <-modelClaim:
+		if offered["limit"] != 7 || offered["speedSlots"] != 2 {
+			t.Errorf("model claim failed to reserve slots for ordinary checks: %v", offered)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("model claim did not run beside publication checks")
+	}
+	close(allowPublication)
 	select {
 	case report := <-reported:
 		if report["gatewayId"] != "fixture" || report["status"] != "succeeded" {

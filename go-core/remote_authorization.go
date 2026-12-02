@@ -40,6 +40,10 @@ func (c *core) remoteExecutorFingerprint(agent string) (string, error) {
 		if err := c.checkHermesLocation(); err != nil {
 			return "", err
 		}
+	case grokAgent:
+		if err := c.checkGrokLocation(); err != nil {
+			return "", err
+		}
 	case "opencode":
 		if err := c.checkOpenCodeLocation(); err != nil {
 			return "", err

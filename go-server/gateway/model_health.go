@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"mime/multipart"
+	"strings"
+
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 )
 
 func modelHealthBody(job modelCheck) (string, []byte) {
@@ -55,6 +58,14 @@ func modelHealthBody(job modelCheck) (string, []byte) {
 		if job.Kind == "publication" {
 			payload["max_output_tokens"] = 64
 		}
+	case peernet.GeminiModelsPath:
+		payload = map[string]any{
+			"contents": []any{map[string]any{
+				"role":  "user",
+				"parts": []map[string]string{{"text": "Reply OK"}},
+			}},
+			"generationConfig": map[string]int{"maxOutputTokens": 64},
+		}
 	default:
 		payload["messages"] = []map[string]string{{"role": "user", "content": "Reply OK"}}
 		payload["max_tokens"] = 1
@@ -93,6 +104,8 @@ func validModelHealth(job modelCheck, data []byte) bool {
 		return false
 	}
 	switch job.Path {
+	case peernet.GeminiModelsPath:
+		return job.Kind == "publication" && validGeminiPublication(data)
 	case "/v1/images/generations":
 		return validImages(data)
 	case "/v1/embeddings":
@@ -127,4 +140,39 @@ func validModelHealth(job modelCheck, data []byte) bool {
 	default:
 		return false
 	}
+}
+
+func validGeminiPublication(data []byte) bool {
+	var evidence peernet.GeminiEvidence
+	if evidence.Observe(data) != nil || !evidence.Terminal ||
+		evidence.Input == nil || *evidence.Input <= 0 || evidence.Output == nil || *evidence.Output <= 0 {
+		return false
+	}
+	var response struct {
+		Candidates []struct {
+			Finish  string `json:"finishReason"`
+			Content struct {
+				Parts []struct {
+					Text    string `json:"text"`
+					Thought bool   `json:"thought"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if json.Unmarshal(data, &response) != nil || len(response.Candidates) != 1 {
+		return false
+	}
+	candidate := response.Candidates[0]
+	if candidate.Finish == "MAX_TOKENS" {
+		return true
+	}
+	if candidate.Finish != "STOP" {
+		return false
+	}
+	for _, part := range candidate.Content.Parts {
+		if !part.Thought && strings.TrimSpace(part.Text) != "" {
+			return true
+		}
+	}
+	return false
 }

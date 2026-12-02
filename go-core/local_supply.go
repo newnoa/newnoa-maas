@@ -196,8 +196,10 @@ func (c *core) localSupplyIdentity(ctx context.Context, session string) (localSu
 func (c *core) ensureLocalSupply(session string) (map[string]any, error) {
 	c.supplyMu.Lock()
 	defer c.supplyMu.Unlock()
-	if _, err := verifiedFRPC(); err != nil {
-		return nil, err
+	if embeddedFRP == nil {
+		if _, err := verifiedFRPC(); err != nil {
+			return nil, err
+		}
 	}
 	device, err := c.localSupplyIdentity(context.Background(), session)
 	if err != nil {

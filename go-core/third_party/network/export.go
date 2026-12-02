@@ -4,6 +4,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"net/http"
 )
 
@@ -29,6 +30,20 @@ func (m *peerOverlayManager) Selected(path string)   { m.selected(path) }
 func Connect(ctx context.Context, route Route, deployment, key string, record func(*Fallback) error, manager *Manager) (*Connection, error) {
 	return connectPeer(ctx, route, deployment, key, record, manager)
 }
+
+// ConnectLAN checks the authorized peer origin, certificate, node and epoch.
+// The caller supplies its address policy in Route.DirectDial. No inference or fallback is attempted.
+func ConnectLAN(ctx context.Context, route Route) (*Connection, error) {
+	if route.DirectDial == nil || !nodePattern.MatchString(route.NodeID) || route.Epoch < 1 {
+		return nil, errors.New("LAN requires a dial policy and a current peer binding")
+	}
+	transport, err := peerTransport(route)
+	if err != nil {
+		return nil, err
+	}
+	return connectPeerLAN(ctx, route, transport)
+}
+
 func ConnectEasyTier(ctx context.Context, route Route, deployment, key string, manager *Manager) (*Connection, error) {
 	return connectPeerPolicy(ctx, route, deployment, key, nil, "easytier", manager)
 }

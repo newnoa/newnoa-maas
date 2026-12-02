@@ -2,12 +2,63 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestPeerRegistrationCarriesTheListeningCertificate(t *testing.T) {
+	n := &connector{ctx: context.Background(), nodeID: "fixture"}
+	stop, pin, err := n.startPeer("127.0.0.1:0", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	registrations := make(chan map[string]any, 1)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var registration map[string]any
+		if json.NewDecoder(r.Body).Decode(&registration) != nil {
+			http.Error(w, "invalid registration", http.StatusBadRequest)
+			return
+		}
+		registrations <- registration
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer api.Close()
+	n.control, n.client = api.URL, api.Client()
+	if err := n.publishPeer(2, peerNetworkState{url: n.peerURL}, false); err != nil {
+		t.Fatal(err)
+	}
+	registration := <-registrations
+	encoded, ok := registration["certificateDer"].(string)
+	if !ok {
+		t.Fatal("registration omitted the peer certificate")
+	}
+	certificate, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Issuer.CommonName == "" || parsed.Subject.CommonName != parsed.Issuer.CommonName {
+		t.Fatal("peer certificate needs a non-empty issuer and matching self-signed subject for Java registration")
+	}
+	digest := sha256.Sum256(certificate)
+	if registration["certificateSha256"] != pin || hex.EncodeToString(digest[:]) != pin {
+		t.Fatal("registered certificate did not match the listening TLS identity")
+	}
+}
 
 func TestProviderPeerPinAndReadiness(t *testing.T) {
 	port, err := net.Listen("tcp", "127.0.0.1:0")
@@ -51,6 +102,17 @@ func TestProviderPeerPinAndReadiness(t *testing.T) {
 	}
 }
 
+func TestProviderPeerLeavesNoEndpointOnInvalidAdvertisement(t *testing.T) {
+	n := &connector{}
+	stop, pin, err := n.startPeer("127.0.0.1:0", "http://127.0.0.1:45678")
+	if stop != nil {
+		stop()
+	}
+	if err == nil || stop != nil || pin != "" || n.peerURL != "" || n.peerCertificateDER != "" {
+		t.Fatal("invalid advertisement populated a peer endpoint")
+	}
+}
+
 func TestProviderPeerAutoAddressAndEphemeralSecret(t *testing.T) {
 	n := &connector{ctx: context.Background(), nodeID: "fixture", epoch: 3, state: "online", purpose: "serving"}
 	stop, pin, err := n.startPeer("127.0.0.1:0", "")
@@ -83,6 +145,31 @@ func TestProviderPeerAutoAddressAndEphemeralSecret(t *testing.T) {
 	defer stopOther()
 	if other.tunnelSecret == firstSecret || other.peerPin == pin {
 		t.Fatal("peer process identity reused")
+	}
+}
+
+func TestPhonePeerAdvertisementFollowsLocalNetwork(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "lan-address")
+	n := &connector{peerLANFile: file, peerAddress: "[::]:15923"}
+	for _, value := range []struct {
+		address, host string
+		cellular      bool
+	}{
+		{"", "127.0.0.1", false},
+		{"192.168.77.31", "192.168.77.31", false},
+		{"cellular", "127.0.0.1", true},
+		{"172.16.200.1", "172.16.200.1", false},
+		{"8.8.8.8", "127.0.0.1", false},
+		{"example.local", "127.0.0.1", false},
+		{"", "127.0.0.1", false},
+	} {
+		if err := os.WriteFile(file, []byte(value.address), 0600); err != nil {
+			t.Fatal(err)
+		}
+		want := peerNetworkState{url: "https://" + value.host + ":15923", cellular: value.cellular}
+		if got := n.currentPeerNetwork(); got != want {
+			t.Errorf("address %q: got %+v, want %+v", value.address, got, want)
+		}
 	}
 }
 

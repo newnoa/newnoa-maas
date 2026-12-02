@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/pelletier/go-toml/v2"
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 	"io"
 	"net"
 	"net/http"
@@ -32,11 +33,14 @@ import (
 
 const maxFrame = 1 << 20
 
-var buildVersion = "0.4.7"
+var buildVersion = "0.5.9"
 
 func inferenceRequestLimit(path string) int64 {
+	if path == "/v1/phone/lan/prepare" {
+		return 2 << 20
+	}
 	path = strings.TrimPrefix(path, "/evaluation")
-	if path == imageEditPath || path == "/v1/chat/completions" || path == "/v1/audio/transcriptions" || path == "/v1/responses" || path == "/v1/messages" {
+	if strings.HasPrefix(path, peernet.GeminiModelsPath+"/") || path == imageEditPath || path == "/v1/chat/completions" || path == "/v1/audio/transcriptions" || path == "/v1/responses" || path == "/v1/messages" {
 		return modelTestRequestLimit
 	}
 	return maxFrame
@@ -220,15 +224,15 @@ func (c *core) loadPersistedAliases() {
 			c.modelAliases[index] = route
 		}
 	}
-	for _, agent := range []string{"codex", "claude-cli", "claude-desktop", "opencode", "openclaw", "hermes-agent"} {
+	for _, agent := range []string{"codex", "claude-cli", "claude-desktop", "opencode", "openclaw", "hermes-agent", grokAgent} {
 		config, path, err := c.agentPaths(agent)
 		if err != nil {
 			continue
 		}
-		if providerListAgent(agent) && (c.safeConfigFile(path) != nil || c.safeConfigFile(config) != nil) {
+		if (providerListAgent(agent) || agent == grokAgent) && (c.safeConfigFile(path) != nil || c.safeConfigFile(config) != nil) {
 			continue
 		}
-		if agent == "opencode" && c.checkOpenCodeLocation() != nil {
+		if agent == "opencode" && c.checkOpenCodeLocation() != nil || agent == grokAgent && c.checkGrokLocation() != nil {
 			continue
 		}
 		data, err := os.ReadFile(path)
@@ -237,7 +241,7 @@ func (c *core) loadPersistedAliases() {
 		}
 		var j journal
 		if json.Unmarshal(data, &j) == nil && j.Stage == "applied" {
-			if j.ProviderCatalog != nil {
+			if j.ProviderCatalog != nil || agent == grokAgent {
 				raw, err := os.ReadFile(config)
 				if err != nil || hash(raw) != j.Installed {
 					continue
@@ -330,7 +334,7 @@ func (c *core) safeConfigFile(path string) error {
 	if path == filepath.Join(c.home, ".newnoa", "claude-desktop-journal.json") {
 		limit *= 8
 	}
-	if path == c.journalPath() || path == filepath.Join(c.home, ".newnoa", "claude-cli-journal.json") || path == filepath.Join(c.home, ".newnoa", "opencode-journal.json") || path == filepath.Join(c.home, ".newnoa", "openclaw-journal.json") || path == filepath.Join(c.home, ".newnoa", "hermes-agent-journal.json") {
+	if path == c.journalPath() || path == filepath.Join(c.home, ".newnoa", "claude-cli-journal.json") || path == filepath.Join(c.home, ".newnoa", "opencode-journal.json") || path == filepath.Join(c.home, ".newnoa", "openclaw-journal.json") || path == filepath.Join(c.home, ".newnoa", "hermes-agent-journal.json") || path == filepath.Join(c.home, ".newnoa", "grok-build-journal.json") {
 		limit *= 2
 	}
 	if path == c.journalPath() {
@@ -350,6 +354,9 @@ func (c *core) previewWithAPIKey(agent, model, apiKey string, aliases ...string)
 		return preview{}, errors.New("valid NEWNOA API key required")
 	}
 	alias := model
+	if agent == "claude-desktop" {
+		alias = defaultDesktopModel
+	}
 	if len(aliases) > 0 && aliases[0] != "" {
 		alias = aliases[0]
 	}
@@ -367,6 +374,9 @@ func (c *core) previewWithAPIKey(agent, model, apiKey string, aliases ...string)
 	}
 	if agent == "openclaw" {
 		return c.previewOpenClaw(model, apiKey, alias)
+	}
+	if agent == grokAgent {
+		return c.previewGrok(model, alias, apiKey)
 	}
 	if agent == "opencode" {
 		return c.previewOpenCode(model, apiKey, alias)
@@ -513,6 +523,11 @@ func (c *core) apply(digest, content string) error {
 			return err
 		}
 	}
+	if c.pending.Agent == grokAgent {
+		if err := c.checkGrokLocation(); err != nil {
+			return err
+		}
+	}
 	if c.pending.Agent == "opencode" {
 		if err := c.checkOpenCodeLocation(); err != nil {
 			return err
@@ -647,7 +662,7 @@ func (c *core) restoreOnStartup(wsl bool) error {
 		return c.restore()
 	}
 	var result error
-	for _, agent := range []string{"codex", "claude-cli", "opencode", "openclaw", "pi-agent", "hermes-agent"} {
+	for _, agent := range []string{"codex", "claude-cli", "opencode", "openclaw", "pi-agent", "hermes-agent", grokAgent} {
 		j, err := c.readProviderJournal(agent)
 		if err != nil {
 			result = errors.Join(result, err)
@@ -662,7 +677,7 @@ func (c *core) restore() error {
 	if dockerRuntime() {
 		return nil
 	}
-	return errors.Join(c.restoreAgent("codex"), c.restoreAgent("claude-cli"), c.restoreAgent("claude-desktop"), c.recoverProviderCatalog("opencode"), c.recoverProviderCatalog("openclaw"), c.recoverProviderCatalog("pi-agent"), c.recoverProviderCatalog("hermes-agent"), c.recoverProviderCatalog("hana-agent"))
+	return errors.Join(c.restoreAgent("codex"), c.restoreAgent("claude-cli"), c.restoreAgent("claude-desktop"), c.recoverGrokConfiguration(), c.recoverProviderCatalog("opencode"), c.recoverProviderCatalog("openclaw"), c.recoverProviderCatalog("pi-agent"), c.recoverProviderCatalog("hermes-agent"), c.recoverProviderCatalog("hana-agent"))
 }
 func (c *core) restoreAgent(agent string) error {
 	if agent == "hana-agent" {
@@ -760,7 +775,20 @@ func (c *core) close() {
 // resolveManagedModel maps an Agent-facing alias back to its authorized deployment ID.
 // It only rewrites a request when the selected API key was used for that alias.
 func (c *core) resolveManagedModel(r *http.Request, authorization string) error {
-	if r.Method != http.MethodPost || (!strings.HasPrefix(authorization, "Bearer nref_") && r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses" && r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/audio/transcriptions" && !isImagePath(r.URL.Path)) {
+	gemini, _ := peernet.ParseGeminiRequest(r.Method, r.URL)
+	if r.Method != http.MethodPost || (!gemini.IsInference() && !strings.HasPrefix(authorization, "Bearer nref_") && r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses" && r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/audio/transcriptions" && !isImagePath(r.URL.Path) && r.URL.Path != peernet.VideoPath && r.URL.Path != peernet.MusicPath) {
+		return nil
+	}
+	if gemini.IsInference() {
+		resolved, err := c.managedModelAlias(gemini.Model, authorization)
+		if err != nil || resolved == gemini.Model {
+			return err
+		}
+		target, ok := peernet.GeminiGenerateTarget(resolved, gemini.Operation == peernet.GeminiStreamGenerateContent)
+		if !ok {
+			return errors.New("Invalid managed Gemini model")
+		}
+		r.URL.Path = target.Path
 		return nil
 	}
 	raw, err := readInferenceBody(r)
@@ -787,26 +815,9 @@ func (c *core) resolveManagedModel(r *http.Request, authorization string) error 
 		}
 		return nil
 	}
-	originalRequested := requested
-	requested = strings.TrimPrefix(requested, "newnoa/")
-	key := managedAgentKeyHash(strings.TrimPrefix(authorization, "Bearer "))
-	c.modelAliasMu.RLock()
-	resolved := ""
-	for aliasKey, route := range c.modelAliases {
-		if strings.HasSuffix(aliasKey, "\n"+requested) && route.Keys[key] {
-			resolved = route.Model
-			break
-		}
-	}
-	c.modelAliasMu.RUnlock()
-	if resolved == "" && strings.HasPrefix(authorization, "Bearer nref_") {
-		return errors.New("Model is outside this native configuration")
-	}
-	if resolved == "" && requested == originalRequested {
-		return nil
-	}
-	if resolved == "" {
-		resolved = requested
+	resolved, err := c.managedModelAlias(requested, authorization)
+	if err != nil || resolved == requested {
+		return err
 	}
 	var updated []byte
 	if asr {
@@ -824,6 +835,22 @@ func (c *core) resolveManagedModel(r *http.Request, authorization string) error 
 	}
 	setInferenceBody(r, updated)
 	return nil
+}
+
+func (c *core) managedModelAlias(requested, authorization string) (string, error) {
+	requested = strings.TrimPrefix(requested, "newnoa/")
+	key := managedAgentKeyHash(strings.TrimPrefix(authorization, "Bearer "))
+	c.modelAliasMu.RLock()
+	defer c.modelAliasMu.RUnlock()
+	for aliasKey, route := range c.modelAliases {
+		if strings.HasSuffix(aliasKey, "\n"+requested) && route.Keys[key] {
+			return route.Model, nil
+		}
+	}
+	if strings.HasPrefix(authorization, "Bearer nref_") {
+		return "", errors.New("Model is outside this native configuration")
+	}
+	return requested, nil
 }
 func (c *core) startProxy(secret string) error { return c.startProxyAt(secret, c.proxyPortValue()) }
 func (c *core) startProxyAt(secret string, port int) error {
@@ -865,10 +892,11 @@ func (c *core) startProxyOn(secret string, port int, allowLAN bool) error {
 		c.publicSVGCore = shared
 	}
 	_, _ = c.historyStore()
+	withFailover := c.withModelFailover(c.hostedInference(inference))
 	forward := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		out := r.Clone(r.Context())
 		c.attachProxySession(out)
-		c.hostedInference(inference).ServeHTTP(w, out)
+		withFailover.ServeHTTP(w, out)
 	})
 	listener := c.proxyListener
 	reserved := listener != nil
@@ -934,13 +962,40 @@ func (c *core) startProxyOn(secret string, port int, allowLAN bool) error {
 			return
 		}
 		w.Header().Set("X-Newnoa-Proxy", hash([]byte(c.localKey)))
-		auth, credentialErr := proxyAuthorization(r.Header)
+		geminiPath := strings.HasPrefix(r.URL.Path, "/v1beta/")
+		gemini, validGemini := peernet.ParseGeminiRequest(r.Method, r.URL)
+		if geminiPath && (!validGemini || !gemini.IsInference() && r.ContentLength != 0) {
+			peernet.WriteGeminiError(w, http.StatusBadRequest, "Invalid Gemini request")
+			return
+		}
+		var auth string
+		var credentialErr error
+		if validGemini {
+			auth, credentialErr = geminiCallerAuthorization(r.Header)
+		} else {
+			auth, credentialErr = proxyAuthorization(r.Header)
+		}
 		if credentialErr != nil {
+			if validGemini {
+				peernet.WriteGeminiError(w, http.StatusBadRequest, "Conflicting authentication headers")
+				return
+			}
 			http.Error(w, "Conflicting credentials", http.StatusUnauthorized)
 			return
 		}
+		if validGemini {
+			key, bearer := strings.CutPrefix(auth, "Bearer ")
+			if !bearer || !validAPIKey(key) {
+				peernet.WriteGeminiError(w, http.StatusUnauthorized, "API key required")
+				return
+			}
+		}
 		if allowLAN && auth == "" {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if secret == "" && auth == "Bearer "+c.localKey && r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.URL.RawQuery == "" {
+			http.Error(w, "API key required", http.StatusUnauthorized)
 			return
 		}
 		if secret != "" && (auth == "" || auth == "Bearer "+c.localKey) {
@@ -953,7 +1008,17 @@ func (c *core) startProxyOn(secret string, port int, allowLAN bool) error {
 				return
 			}
 		}
-		if !((r.Method == "GET" && r.URL.Path == "/v1/models") || (r.Method == "POST" && historyInferencePath(r.URL.Path))) {
+		_, _, videoTask := peernet.VideoTaskPath(r.URL.Path)
+		_, _, _, musicTask := peernet.MusicTaskPath(r.URL.Path, r.URL.RawQuery)
+		if (musicTask && (r.URL.ForceQuery || r.ContentLength != 0)) || (r.URL.Path == peernet.MusicPath && (r.URL.RawQuery != "" || r.URL.ForceQuery)) {
+			http.Error(w, "Invalid music request", http.StatusBadRequest)
+			return
+		}
+		if (videoTask || r.URL.Path == peernet.VideoPath) && (r.URL.RawQuery != "" || r.URL.ForceQuery || (videoTask && r.ContentLength != 0)) {
+			http.Error(w, "Invalid video request", http.StatusBadRequest)
+			return
+		}
+		if !(validGemini || (r.Method == "GET" && (r.URL.Path == "/v1/models" || videoTask || musicTask)) || (r.Method == "POST" && (historyInferencePath(r.URL.Path) || r.URL.Path == peernet.VideoPath || r.URL.Path == peernet.MusicPath))) {
 			http.NotFound(w, r)
 			return
 		}
@@ -996,6 +1061,7 @@ func (c *core) startProxyOn(secret string, port int, allowLAN bool) error {
 		}
 		r.Header.Del("X-Api-Key")
 		r.Header.Del("api-key")
+		r.Header.Del("X-Goog-Api-Key")
 		if ref, local := strings.CutPrefix(auth, "Bearer nref_"); local {
 			upstream, err := c.localReferenceAuthorization(r.Context(), r.RemoteAddr, "nref_"+ref)
 			if err != nil {
@@ -1005,6 +1071,10 @@ func (c *core) startProxyOn(secret string, port int, allowLAN bool) error {
 			auth = "Bearer " + upstream
 		}
 		r.Header.Set("Authorization", auth)
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.URL.Query().Get("format") == "codex" {
+			serveLocalCodexCatalog(w, r, c.localInference(forward))
+			return
+		}
 		c.localInference(forward).ServeHTTP(w, r)
 	}))}
 	server := c.server
@@ -1042,6 +1112,12 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 	if method == "proxy.compression.stats" {
 		return c.compressionStatsCommand(raw)
 	}
+	if method == "proxy.diagnose" {
+		if len(raw) > 0 && string(raw) != "{}" {
+			return nil, errors.New("diagnostics accepts no parameters")
+		}
+		return c.diagnoseProxy(), nil
+	}
 	if strings.HasPrefix(method, "remote.") || strings.HasPrefix(method, "agent.remote.") {
 		return c.remoteRPC(method, raw)
 	}
@@ -1064,6 +1140,7 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 		Endpoint        string                      `json:"endpoint"`
 		Method          string                      `json:"deploymentMethod"`
 		SourceType      string                      `json:"sourceType"`
+		InferencePath   string                      `json:"inferencePath"`
 		APIKey          string                      `json:"apiKey"`
 		ProviderAction  string                      `json:"providerAction"`
 		ProviderModels  []providerModel             `json:"providerModels"`
@@ -1090,13 +1167,13 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 	}
 	if method == "model.list" {
 		if p.SourceType == "online" {
-			return listModelsWithPolicy(p.Endpoint, p.APIKey, supplyPolicy{edition: "online"})
+			return listModelsForProtocol(p.Endpoint, p.APIKey, p.InferencePath, supplyPolicy{edition: "online"})
 		}
 		policy, err := c.supplyPolicy(p.Session)
 		if err != nil {
 			return nil, err
 		}
-		return listModelsWithPolicy(p.Endpoint, p.APIKey, policy)
+		return listModelsForProtocol(p.Endpoint, p.APIKey, p.InferencePath, policy)
 	}
 	if method == "model.service.check" {
 		policy, err := c.supplyPolicy(p.Session)
@@ -1174,11 +1251,6 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 			c.connector.stop()
 		}
 		return map[string]any{"state": "stopping"}, nil
-	case "proxy.diagnose":
-		if len(raw) > 0 && string(raw) != "{}" {
-			return nil, errors.New("diagnostics accepts no parameters")
-		}
-		return c.diagnoseProxy(), nil
 	case "proxy.endpoint":
 		var settings struct {
 			IP       *string `json:"ip"`
@@ -1263,7 +1335,7 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 			}
 			selection := &agentSelectionAuthorization{Session: p.Session, Owner: owner, KeyID: p.KeyID, Secret: p.APIKey}
 			if p.ProviderAction == "add" || p.ProviderAction == "default" {
-				if len(p.ProviderModels) == 0 || len(p.ProviderModels) > 64 {
+				if len(p.ProviderModels) == 0 || len(p.ProviderModels) > managedProviderModelLimit(p.Agent) {
 					return nil, errors.New("Invalid managed model selection")
 				}
 				for _, model := range p.ProviderModels {
@@ -1297,7 +1369,7 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 			pr.Content = ""
 			return pr, nil
 		}
-		if p.Agent == "opencode" {
+		if p.Agent == "opencode" || p.Agent == grokAgent {
 			if err := c.validateAgentSelection(context.Background(), p.Session, p.KeyID, p.APIKey, []string{p.Model}); err != nil {
 				c.pending = nil
 				return nil, err
@@ -1311,7 +1383,7 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 		if err == nil && p.ReasoningEffort != "" {
 			pr, err = c.withCodexReasoning(pr, p.ReasoningEffort)
 		}
-		if err == nil && p.Agent == "opencode" {
+		if err == nil && (p.Agent == "opencode" || p.Agent == grokAgent) {
 			c.pendingAgentSelection = &agentSelectionAuthorization{Session: p.Session, KeyID: p.KeyID, Secret: p.APIKey, Models: []string{p.Model}}
 		}
 		pr.Operation, pr.Capabilities = agentOperation(p.Agent)
@@ -1359,7 +1431,7 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 		}
 		c.modelAliasMu.RLock()
 		for existingAlias, route := range c.modelAliases {
-			if (pending.providerCatalog != nil || pending.Agent == "codex" || pending.Agent == "claude-cli" || pending.Agent == "claude-desktop") && strings.HasPrefix(existingAlias, pending.Agent+"\n") {
+			if (pending.providerCatalog != nil || pending.Agent == "codex" || pending.Agent == "claude-cli" || pending.Agent == "claude-desktop" || pending.Agent == grokAgent) && strings.HasPrefix(existingAlias, pending.Agent+"\n") {
 				continue
 			}
 			if (pending.Agent == "pi-agent" || pending.Agent == "openclaw") && strings.HasPrefix(existingAlias, pending.Agent+"\n") && !route.Keys[keyHash] {
@@ -1380,7 +1452,7 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 		if c.modelAliases == nil {
 			c.modelAliases = map[string]agentModelRoute{}
 		}
-		if pending.providerCatalog != nil || pending.Agent == "codex" || pending.Agent == "claude-cli" || pending.Agent == "claude-desktop" || pending.Agent == "pi-agent" || pending.Agent == "openclaw" {
+		if pending.providerCatalog != nil || pending.Agent == "codex" || pending.Agent == "claude-cli" || pending.Agent == "claude-desktop" || pending.Agent == "pi-agent" || pending.Agent == "openclaw" || pending.Agent == grokAgent {
 			for key := range c.modelAliases {
 				if strings.HasPrefix(key, pending.Agent+"\n") {
 					delete(c.modelAliases, key)
@@ -1445,6 +1517,7 @@ func (c *core) handle(method string, raw json.RawMessage) (result any, retErr er
 		route.Keys[keyHash] = true
 		c.modelAliases[aliasKey] = route
 		c.modelAliasMu.Unlock()
+		c.pendingAgentSelection = nil
 		return map[string]any{"applied": true}, nil
 	case "agent.restore":
 		c.pending, c.pendingAgentSelection = nil, nil
@@ -1544,10 +1617,12 @@ func main() {
 		gateway = "https://server.example.invalid"
 	}
 	c := newCore(home, gateway)
-	_ = c.bindStartupPort(port)
 	defer c.shutdown()
-	if err = c.restoreOnStartup(wsl); err != nil {
-		fmt.Fprintln(os.Stderr, "configuration recovery requires review")
+	if runtime.GOOS != "android" {
+		_ = c.bindStartupPort(port)
+		if err = c.restoreOnStartup(wsl); err != nil {
+			fmt.Fprintln(os.Stderr, "configuration recovery requires review")
+		}
 	}
 	if _, err = c.historyStore(); err != nil {
 		fmt.Fprintln(os.Stderr, "Call record maintenance could not start")

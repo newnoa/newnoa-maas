@@ -43,7 +43,7 @@ func TestHistorySyncCommitBeforeCursorAndCorruption(t *testing.T) {
 			item["id"] = "r"
 			item["kind"] = "record"
 			item["sequence"] = "1"
-			item["metadata"] = map[string]any{"scope": "own", "callerAccountId": account, "keyName": "[TEST] trusted key"}
+			item["metadata"] = map[string]any{"scope": "own", "callerAccountId": account, "keyName": "[TEST] trusted key", "modelCategory": "video", "videoResolution": "480p", "videoOutputSeconds": "4.000001"}
 			json.NewEncoder(w).Encode(map[string]any{"schemaVersion": 1, "items": []any{item}, "nextCursor": "1", "done": true})
 		case "/api/v1/me/history/sync/blocks":
 			var input struct {
@@ -96,6 +96,10 @@ func TestHistorySyncCommitBeforeCursorAndCorruption(t *testing.T) {
 	record, err := m.store.Get(context.Background(), account, "own", "r")
 	if err != nil || record["request"] != string(body) || record["keyName"] != "[TEST] trusted key" {
 		t.Fatal(record, err)
+	}
+	page, err := m.store.Query(context.Background(), account, historyQuery{ModelCategory: "video", Scope: "own", Limit: 10})
+	if err != nil || len(page.Items) != 1 || page.Items[0]["videoOutputSeconds"] != "4.000001" {
+		t.Fatal("synchronized video is missing from local history", page, err)
 	}
 	var cursor string
 	if err = h.db.QueryRow("SELECT cursor FROM history_sync_cursors WHERE viewer=? AND scope='own'", account).Scan(&cursor); err != nil || cursor != "2" {

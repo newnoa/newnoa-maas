@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -20,8 +21,9 @@ type agentVersionResult struct {
 	Identity       string `json:"identity,omitempty"`
 }
 
-var agentVersionCommands = map[string]string{"codex": "codex", "claude-cli": "claude", "opencode": "opencode", "openclaw": "openclaw", "pi-agent": "pi"}
+var agentVersionCommands = map[string]string{"codex": "codex", "claude-cli": "claude", "opencode": "opencode", "openclaw": "openclaw", "pi-agent": "pi", grokAgent: "grok"}
 var agentVersionPatterns = map[string]*regexp.Regexp{
+	grokAgent:    regexp.MustCompile(`^grok [0-9]+\.[0-9]+\.[0-9]+ \([a-f0-9]+\)( \[[a-z0-9-]+\])?$`),
 	"codex":      regexp.MustCompile(`^codex-cli [0-9][a-zA-Z0-9.+_-]*$`),
 	"claude-cli": regexp.MustCompile(`^[0-9][a-zA-Z0-9.+_-]* \(Claude Code\)$`),
 	"opencode":   regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.+_-]*$`),
@@ -46,7 +48,8 @@ func versionIdentity(info os.FileInfo) string {
 	return fmt.Sprintf("%d:%d:%s", info.Size(), info.ModTime().UnixNano(), info.Mode())
 }
 func (c *core) agentVersion(agent string) agentVersionResult {
-	if !versionQueriesSupported() {
+	windowsGrok := runtime.GOOS == "windows" && agent == grokAgent
+	if !versionQueriesSupported() && !windowsGrok {
 		return agentVersionResult{State: "unsupported"}
 	}
 	name, ok := agentVersionCommands[agent]
@@ -54,11 +57,14 @@ func (c *core) agentVersion(agent string) agentVersionResult {
 		return agentVersionResult{State: "unsupported"}
 	}
 	unavailable := agentVersionResult{State: "unavailable"}
-	binary, err := exec.LookPath(name)
+	binaryPath, err := exec.LookPath(name)
+	if agent == grokAgent {
+		binaryPath, err = grokExecutable(c.home)
+	}
 	if err != nil {
 		return unavailable
 	}
-	binary, err = filepath.Abs(binary)
+	binary, err := filepath.Abs(binaryPath)
 	if err != nil {
 		return unavailable
 	}
@@ -88,7 +94,17 @@ func (c *core) agentVersion(agent string) agentVersionResult {
 	output := new(versionOutput)
 	command.Stdout = output
 	command.Stderr = io.Discard
-	if err = runVersionCommand(command); err != nil {
+	if windowsGrok {
+		cleanup, startErr := startRemoteNativeProcess(command)
+		if startErr != nil {
+			return unavailable
+		}
+		defer cleanup()
+		err = command.Wait()
+	} else {
+		err = runVersionCommand(command)
+	}
+	if err != nil {
 		return unavailable
 	}
 	after, err := os.Stat(binary)

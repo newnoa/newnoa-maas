@@ -37,6 +37,7 @@ func TestTranscriptionNativeStreamAndUsage(t *testing.T) {
 		usage                       bool
 	}{
 		{"json", "", `{"type":"transcript.text.done","text":"language English<asr_text>hello","usage":{"input_tokens":171,"output_tokens":30,"input_tokens_details":{"cached_tokens":9}}}`, "succeeded", true},
+		{"provider rejected", "", "", "failed", false},
 		{"json false", "false", `{"text":"hello"}`, "succeeded", false},
 		{"stream", "true", delta + done + "data: [DONE]\n\n", "succeeded", true},
 		{"done without sentinel", "true", done, "succeeded", true},
@@ -64,6 +65,9 @@ func TestTranscriptionNativeStreamAndUsage(t *testing.T) {
 				if r.FormValue("model") != "qwen3-asr-0.6b" || r.FormValue("stream") != tc.stream {
 					t.Error("multipart field changed")
 				}
+				if tc.state == "failed" {
+					w.WriteHeader(http.StatusBadRequest)
+				}
 				if tc.stream == "true" {
 					w.Header().Set("Content-Type", "text/event-stream")
 				}
@@ -75,9 +79,12 @@ func TestTranscriptionNativeStreamAndUsage(t *testing.T) {
 				case strings.HasSuffix(r.URL.Path, "/authorize"):
 					io.WriteString(w, `{"model":"qwen3-asr-0.6b"}`)
 				case strings.HasSuffix(r.URL.Path, "/dispatches"):
-					json.NewEncoder(w).Encode(map[string]any{"requestId": "asr", "permit": "fixture", "endpoint": upstream.URL})
+					json.NewEncoder(w).Encode(map[string]any{"requestId": "asr", "permit": "dispatch-asr-permit", "endpoint": upstream.URL})
 				case strings.HasSuffix(r.URL.Path, "/finalize"):
 					json.NewDecoder(r.Body).Decode(&final)
+					if final["permit"] != "dispatch-asr-permit" || final["gatewayId"] != "fixture" || final["executionClosed"] != true {
+						t.Error("ASR finalization is not bound to the dispatched permit and gateway")
+					}
 					final = meterFixtureSelectedEvidence(r, final)
 					io.WriteString(w, `{}`)
 				default:

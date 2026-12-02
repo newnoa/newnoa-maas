@@ -67,7 +67,7 @@ func TestCategoryRecoverySaveAndDeleteRollbackPreserveIdentityAndBody(t *testing
 		t.Fatal("invalid location must not claim successful cleanup")
 	}
 	categoryRecoveryExec(t, s.db, "UPDATE nn_history_record_locations SET model_category='image'")
-	invalid := categoryRecoveryValue("invalid", "video")
+	invalid := categoryRecoveryValue("invalid", "unsupported")
 	if err = s.Save(ctx, "viewer", "own", invalid); err == nil {
 		t.Fatal("unsupported category accepted")
 	}

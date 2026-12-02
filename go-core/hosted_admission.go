@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-type hostedControlHTTPError struct{ status int }
+type hostedControlHTTPError struct {
+	status       int
+	pointsDenied bool
+}
 
 func (*hostedControlHTTPError) Error() string { return "hosted control rejected request" }
 

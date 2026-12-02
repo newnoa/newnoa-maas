@@ -14,57 +14,34 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"golang.org/x/net/dns/dnsmessage"
 )
 
-func dualStackFixtureDNS(t *testing.T) {
+func newDualStackEgressFixture(t *testing.T) *gateway {
 	t.Helper()
-	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		buffer := make([]byte, 4096)
-		for {
-			n, address, err := server.ReadFrom(buffer)
+	g := newGateway("http://127.0.0.1", "fixture", "fixture", nil)
+	t.Cleanup(g.egress.CloseIdleConnections)
+	transport := g.egress.Transport.(telemetryTransport).next.(imageResponseTransport).regular.(*http.Transport)
+	// Map validated documentation addresses to local test listeners at the socket boundary.
+	transport.DialContext = safeDialer{
+		timeout: time.Second,
+		lookup:  fixedEgressIPs("2001:db8::1", "192.0.2.1"),
+		dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
 			if err != nil {
-				return
+				return nil, err
 			}
-			var question dnsmessage.Message
-			if question.Unpack(buffer[:n]) != nil {
-				continue
+			switch host {
+			case "2001:db8::1":
+				host = "::1"
+			case "192.0.2.1":
+				host = "127.0.0.1"
+			default:
+				return nil, errors.New("unexpected fixture address")
 			}
-			answer := dnsmessage.Message{Header: dnsmessage.Header{ID: question.ID, Response: true, RecursionDesired: true, RecursionAvailable: true}, Questions: question.Questions}
-			for _, q := range question.Questions {
-				resource := dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: dnsmessage.ClassINET, TTL: 60}}
-				switch q.Type {
-				case dnsmessage.TypeAAAA:
-					resource.Body = &dnsmessage.AAAAResource{AAAA: [16]byte{15: 1}}
-				case dnsmessage.TypeA:
-					resource.Body = &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}}
-				default:
-					continue
-				}
-				answer.Answers = append(answer.Answers, resource)
-			}
-			data, err := answer.Pack()
-			if err == nil {
-				_, _ = server.WriteTo(data, address)
-			}
-		}
-	}()
-	original := net.DefaultResolver
-	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "udp4", server.LocalAddr().String())
-	}}
-	t.Cleanup(func() {
-		net.DefaultResolver = original
-		_ = server.Close()
-		<-done
-	})
+			return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(host, port))
+		},
+	}.DialContext
+	return g
 }
 
 func fixedEgressIPs(values ...string) func(context.Context, string) ([]net.IPAddr, error) {
@@ -94,6 +71,7 @@ func TestSafeDialerRejectsEntireUnsafeAnswerBeforeConnecting(t *testing.T) {
 		{"mixed private IPv6", []string{"8.8.8.8", "fd00::1"}, nil},
 		{"mixed mapped private", []string{"8.8.8.8", "::ffff:192.168.1.1"}, nil},
 		{"mixed metadata range", []string{"8.8.8.8", "100.100.100.200"}, nil},
+		{"named exception does not authorize loopback", []string{"127.0.0.1"}, []string{"fixture.invalid:443"}},
 		{"invalid even when host allowed", []string{"8.8.8.8", "invalid"}, []string{"fixture.invalid:443"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,6 +85,18 @@ func TestSafeDialerRejectsEntireUnsafeAnswerBeforeConnecting(t *testing.T) {
 				t.Fatalf("unsafe answer dialed: connection=%v err=%v attempts=%d", connection != nil, err, dials)
 			}
 		})
+	}
+}
+
+func TestLocalhostEgressExceptionOnlyAcceptsLoopback(t *testing.T) {
+	const address = "localhost:8081"
+	allow := []string{address}
+	ctx := context.Background()
+	if _, err := safeAddresses(ctx, address, allow, fixedEgressIPs("::1", "127.0.0.1")); err != nil {
+		t.Fatalf("approved localhost endpoint rejected: %v", err)
+	}
+	if _, err := safeAddresses(ctx, address, allow, fixedEgressIPs("127.0.0.1", "192.168.1.1")); err == nil {
+		t.Fatal("localhost exception accepted a non-loopback address")
 	}
 }
 
@@ -346,13 +336,11 @@ func dualStackHTTPServers(t *testing.T, handler http.Handler, secure bool) (stri
 }
 
 func TestEgressDoesNotFallbackAfterTLSFailure(t *testing.T) {
-	dualStackFixtureDNS(t)
 	var requests atomic.Int32
 	address, first, second := dualStackHTTPServers(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		requests.Add(1)
 	}), true)
-	g := newGateway("http://127.0.0.1", "fixture", "fixture", []string{address})
-	t.Cleanup(g.egress.CloseIdleConnections)
+	g := newDualStackEgressFixture(t)
 	request, _ := http.NewRequest("POST", "https://"+address+"/v1/messages", bytes.NewBufferString("one request"))
 	request.GetBody = nil
 	response, err := g.egress.Do(request)
@@ -365,7 +353,6 @@ func TestEgressDoesNotFallbackAfterTLSFailure(t *testing.T) {
 }
 
 func TestEgressDoesNotFallbackAfterHTTPRequestWasSent(t *testing.T) {
-	dualStackFixtureDNS(t)
 	var requests atomic.Int32
 	address, first, second := dualStackHTTPServers(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -380,8 +367,7 @@ func TestEgressDoesNotFallbackAfterHTTPRequestWasSent(t *testing.T) {
 		}
 		_ = connection.Close()
 	}), false)
-	g := newGateway("http://127.0.0.1", "fixture", "fixture", []string{address})
-	t.Cleanup(g.egress.CloseIdleConnections)
+	g := newDualStackEgressFixture(t)
 	request, _ := http.NewRequest("POST", "http://"+address+"/v1/messages", bytes.NewBufferString("one request"))
 	request.GetBody = nil
 	response, err := g.egress.Do(request)
@@ -394,7 +380,6 @@ func TestEgressDoesNotFallbackAfterHTTPRequestWasSent(t *testing.T) {
 }
 
 func TestEgressFallbackPreservesTLSHostnameAndCertificateVerification(t *testing.T) {
-	dualStackFixtureDNS(t)
 	var requests atomic.Int32
 	var expectedHost string
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -409,8 +394,7 @@ func TestEgressFallbackPreservesTLSHostnameAndCertificateVerification(t *testing
 	expectedHost = upstream.Certificate().DNSNames[0]
 	_, port, _ := net.SplitHostPort(upstream.Listener.Addr().String())
 	address := net.JoinHostPort(expectedHost, port)
-	g := newGateway("http://127.0.0.1", "fixture", "fixture", []string{address})
-	t.Cleanup(g.egress.CloseIdleConnections)
+	g := newDualStackEgressFixture(t)
 	roots := x509.NewCertPool()
 	roots.AddCert(upstream.Certificate())
 	transport := g.egress.Transport.(telemetryTransport).next.(imageResponseTransport).regular.(*http.Transport)
@@ -428,7 +412,6 @@ func TestEgressFallbackPreservesTLSHostnameAndCertificateVerification(t *testing
 }
 
 func TestEgressConnectsSecondAddressWithoutReplayingHTTP(t *testing.T) {
-	dualStackFixtureDNS(t)
 	var requests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -441,12 +424,7 @@ func TestEgressConnectsSecondAddressWithoutReplayingHTTP(t *testing.T) {
 	defer upstream.Close()
 	_, port, _ := net.SplitHostPort(upstream.Listener.Addr().String())
 	address := net.JoinHostPort("dual-stack.fixture.invalid", port)
-	ips, err := net.DefaultResolver.LookupIPAddr(context.Background(), "dual-stack.fixture.invalid")
-	if err != nil || len(ips) != 2 || ips[0].IP.To4() != nil {
-		t.Fatalf("fixture must resolve IPv6 first: %v %v", ips, err)
-	}
-	g := newGateway("http://127.0.0.1", "fixture", "fixture", []string{address})
-	t.Cleanup(g.egress.CloseIdleConnections)
+	g := newDualStackEgressFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	request, _ := http.NewRequestWithContext(ctx, "POST", "http://"+address+"/v1/messages", bytes.NewBufferString("one request"))

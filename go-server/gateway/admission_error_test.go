@@ -1,11 +1,39 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestPointsAdmissionDiagnosticHeader(t *testing.T) {
+	const header = "X-Newnoa-Diagnostic-Id"
+	const id = "f2e37b9d-b54b-4048-90ea-c8f09542884a"
+	for _, tc := range []struct{ name, value, want string }{
+		{"valid", id, id},
+		{"missing", "", ""},
+		{"invalid", "private-control-value", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(header, tc.value)
+				w.WriteHeader(http.StatusPaymentRequired)
+				_, _ = w.Write([]byte("private-control-detail"))
+			}))
+			defer api.Close()
+			g := &gateway{api: api.URL, client: api.Client(), id: "fixture"}
+			w := httptest.NewRecorder()
+			controlFailure(w, g.control(context.Background(), "/dispatches", nil, nil))
+			if w.Code != http.StatusPaymentRequired || w.Header().Get(header) != tc.want ||
+				strings.Contains(w.Body.String(), "private-control-detail") {
+				t.Fatalf("status=%d header=%q body=%q", w.Code, w.Header().Get(header), w.Body.String())
+			}
+		})
+	}
+}
 
 func TestAdmissionErrorsKeepSafeSpecificCause(t *testing.T) {
 	for _, tc := range []struct{ code, want string }{

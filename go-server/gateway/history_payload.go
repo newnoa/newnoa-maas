@@ -12,7 +12,7 @@ import (
 
 func historyInferencePath(path string) bool {
 	switch path {
-	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/embeddings", "/v1/rerank", "/v1/audio/transcriptions", "/v1/systemone", "/v1/images/generations", "/v1/images/edits":
+	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/embeddings", "/v1/rerank", "/v1/audio/transcriptions", "/v1/music/generations", "/v1/videos", "/v1/systemone", "/v1/images/generations", "/v1/images/edits":
 		return true
 	}
 	return false
@@ -20,7 +20,7 @@ func historyInferencePath(path string) bool {
 
 func historyModelType(value string) string {
 	switch value {
-	case "llm", "image", "asr", "decision", "embedding", "reranking", "reranker", "recommendation", "predictive", "world", "other":
+	case "llm", "image", "asr", "music", "video", "decision", "embedding", "reranking", "reranker", "recommendation", "predictive", "world", "other":
 		return value
 	}
 	return ""

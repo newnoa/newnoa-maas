@@ -37,6 +37,11 @@ func TestDispatchReservationHintsUseOriginalBytesAndValidatedOutput(t *testing.T
 		{"remote-tools", "/v1/responses", `{"model":"fixture","input":"hi","tools":[{"type":"web_search"}],"max_output_tokens":64}`, false, 64},
 		{"svg-no-thinking", "/v1/chat/completions", `{"model":"fixture","messages":[{"role":"user","content":"draw svg"}],"reasoning_effort":"none","max_tokens":32768}`, true, 32768},
 		{"tools-in-json", "/v1/chat/completions", `{"model":"fixture","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"test","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}}],"max_tokens":16}`, true, 16},
+		{"magpie-tool-history", "/v1/chat/completions", `{"model":"fixture","messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"result"}],"max_tokens":4096,"stream":false}`, true, 4096},
+		{"chat-null-assistant-tool-content", "/v1/chat/completions", `{"model":"fixture","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}],"max_tokens":16}`, true, 16},
+		{"chat-null-user-content", "/v1/chat/completions", `{"model":"fixture","messages":[{"role":"user","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}],"max_tokens":16}`, false, 16},
+		{"chat-media-with-tool-call", "/v1/chat/completions", `{"model":"fixture","messages":[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/image"}}],"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}],"max_tokens":16}`, false, 16},
+		{"chat-unknown-tool-call", "/v1/chat/completions", `{"model":"fixture","messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"remote","function":{"name":"lookup","arguments":"{}"}}]}],"max_tokens":16}`, false, 16},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var dispatch map[string]json.RawMessage

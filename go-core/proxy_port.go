@@ -60,7 +60,7 @@ func (c *core) canChangeProxyPort(port int) error {
 	_, piJournal := c.piPaths()
 	_, hanaJournal := c.hanaPaths()
 	journals := []string{piJournal, hanaJournal}
-	for _, agent := range []string{"codex", "claude-cli", "claude-desktop", "opencode", "openclaw", "hermes-agent"} {
+	for _, agent := range []string{"codex", "claude-cli", "claude-desktop", "opencode", "openclaw", "hermes-agent", grokAgent} {
 		_, journal, err := c.agentPaths(agent)
 		if err != nil {
 			return err

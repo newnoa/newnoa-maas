@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -50,6 +52,7 @@ type gatewaySelector struct {
 	mu        sync.Mutex
 	currentID string
 	caches    map[string]gatewayCacheEntry
+	refresh   singleflight.Group
 }
 
 type gatewayCacheEntry struct {
@@ -61,6 +64,18 @@ type gatewayCacheEntry struct {
 
 func newGatewaySelector(control string) *gatewaySelector {
 	selector := &gatewaySelector{now: time.Now}
+	client := &http.Client{
+		Timeout: gatewayProbeTimeout,
+		Transport: telemetryTransport{
+			next: &http.Transport{
+				IdleConnTimeout:     30 * time.Second,
+				MaxIdleConnsPerHost: 8,
+			},
+			propagate: true,
+			route:     "desktop.gateway.discovery",
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	selector.discover = func(ctx context.Context, apiKey string, model string) ([]gatewayEndpoint, error) {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(control, "/")+"/api/v1/gateways", nil)
 		if err != nil {
@@ -75,7 +90,6 @@ func newGatewaySelector(control string) *gatewaySelector {
 			request.Header.Set("X-Api-Key", apiKey)
 			request.Header.Set("Authorization", session)
 		}
-		client := &http.Client{Timeout: gatewayProbeTimeout, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		response, err := client.Do(request)
 		if err != nil {
 			return nil, err
@@ -154,7 +168,11 @@ func probeGatewayReady(ctx context.Context, endpoint gatewayEndpoint) (time.Dura
 	}
 	request = request.WithContext(context.WithValue(request.Context(), selectedGatewayContext{}, endpoint))
 	started := time.Now()
-	client := &http.Client{Timeout: gatewayProbeTimeout, Transport: gatewayTransport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{
+		Timeout:       gatewayProbeTimeout,
+		Transport:     telemetryTransport{next: gatewayTransport{}, propagate: true, route: "desktop.gateway.readiness"},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return 0, err
@@ -172,31 +190,55 @@ func (s *gatewaySelector) selectGateway(ctx context.Context, apiKey string) (gat
 }
 
 func (s *gatewaySelector) selectGatewayForModel(ctx context.Context, apiKey, model string) (gatewayEndpoint, bool) {
-	if s == nil || s.discover == nil || s.probe == nil || !validAPIKey(apiKey) {
+	if s == nil || s.discover == nil || s.probe == nil || !validAPIKey(apiKey) || ctx.Err() != nil {
 		return gatewayEndpoint{}, false
 	}
 	session, _ := ctx.Value(gatewaySessionContext{}).(string)
 	key := hash([]byte(apiKey + "\n" + model + "\n" + session))
-	s.mu.Lock()
 	now := time.Now
 	if s.now != nil {
 		now = s.now
 	}
-	if cached, ok := s.caches[key]; ok && now().Before(cached.until) {
-		s.mu.Unlock()
+	if cached, ok := s.cachedGateway(key, now()); ok {
 		return cached.endpoint, cached.selected
 	}
-	currentID := s.currentID
-	s.mu.Unlock()
+	result := s.refresh.DoChan(key, func() (any, error) {
+		if cached, ok := s.cachedGateway(key, now()); ok {
+			return cached, nil
+		}
+		// Each caller can stop waiting. A shared refresh has its own bounded lifetime.
+		lookup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*gatewayProbeTimeout)
+		defer cancel()
+		endpoint, selected := s.discoverGateway(lookup, apiKey, model)
+		entry := gatewayCacheEntry{until: now().Add(gatewayCacheTTL), endpoint: endpoint, selected: selected}
+		s.cache(key, entry)
+		return entry, nil
+	})
+	select {
+	case <-ctx.Done():
+		return gatewayEndpoint{}, false
+	case shared := <-result:
+		if ctx.Err() != nil {
+			return gatewayEndpoint{}, false
+		}
+		entry := shared.Val.(gatewayCacheEntry)
+		return entry.endpoint, entry.selected
+	}
+}
+
+func (s *gatewaySelector) cachedGateway(key string, now time.Time) (gatewayCacheEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.caches[key]
+	return entry, ok && now.Before(entry.until)
+}
+
+func (s *gatewaySelector) discoverGateway(ctx context.Context, apiKey, model string) (gatewayEndpoint, bool) {
 	if endpoint, ok := s.selectPreferred(ctx); ok {
-		s.cache(key, gatewayCacheEntry{until: now().Add(gatewayCacheTTL), endpoint: endpoint, selected: true})
 		return endpoint, true
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 3*gatewayProbeTimeout)
-	defer cancel()
-	endpoints, err := s.discover(probeCtx, apiKey, model)
+	endpoints, err := s.discover(ctx, apiKey, model)
 	if err != nil || len(endpoints) == 0 || len(endpoints) > gatewayMaxNodes {
-		s.cache(key, gatewayCacheEntry{until: now().Add(gatewayCacheTTL)})
 		return gatewayEndpoint{}, false
 	}
 	results := make([]gatewayProbeResult, 0, len(endpoints))
@@ -209,11 +251,11 @@ func (s *gatewaySelector) selectGatewayForModel(ctx context.Context, apiKey, mod
 			defer group.Done()
 			select {
 			case limit <- struct{}{}:
-			case <-probeCtx.Done():
+			case <-ctx.Done():
 				return
 			}
 			defer func() { <-limit }()
-			latency, err := s.probe(probeCtx, endpoint)
+			latency, err := s.probe(ctx, endpoint)
 			if err != nil || latency <= 0 {
 				return
 			}
@@ -224,14 +266,12 @@ func (s *gatewaySelector) selectGatewayForModel(ctx context.Context, apiKey, mod
 	}
 	group.Wait()
 	if len(results) == 0 {
-		s.cache(key, gatewayCacheEntry{until: now().Add(gatewayCacheTTL)})
 		return gatewayEndpoint{}, false
 	}
 	s.mu.Lock()
-	selected := chooseGateway(results, currentID)
+	selected := chooseGateway(results, s.currentID)
 	s.currentID = selected.ID
 	s.mu.Unlock()
-	s.cache(key, gatewayCacheEntry{until: now().Add(gatewayCacheTTL), endpoint: selected.gatewayEndpoint, selected: true})
 	return selected.gatewayEndpoint, true
 }
 

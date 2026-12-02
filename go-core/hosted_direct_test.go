@@ -472,6 +472,40 @@ func TestHostedPendingReportsResumeWhenProxyStarts(t *testing.T) {
 	}
 }
 
+func TestHostedModelCatalogKeepsContextFromBothSources(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/client/hosted/models" {
+			t.Errorf("unexpected API %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `[{"id":"`+hostedFixtureID+`","model":"private-model","contextWindow":64000}]`)
+	}))
+	defer api.Close()
+	c := &core{control: api.URL}
+	handler := c.hostedInference(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"data":[{"id":"gateway-model","context_length":128000,"context_window":128000}]}`)
+	}))
+	request := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	request.Header.Set("Authorization", "Bearer ses_fixture")
+	request.Header.Set("X-Api-Key", "nn_fixture")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	var listing struct {
+		Data []struct {
+			ID            string `json:"id"`
+			ContextLength int    `json:"context_length"`
+			ContextWindow int    `json:"context_window"`
+		} `json:"data"`
+	}
+	err := json.Unmarshal(response.Body.Bytes(), &listing)
+	if response.Code != http.StatusOK || err != nil || len(listing.Data) != 2 ||
+		listing.Data[0].ID != "gateway-model" || listing.Data[0].ContextLength != 128000 || listing.Data[0].ContextWindow != 128000 ||
+		listing.Data[1].ID != hostedFixtureID || listing.Data[1].ContextLength != 64000 || listing.Data[1].ContextWindow != 64000 {
+		t.Fatalf("model listing: %d %s (%v)", response.Code, response.Body.String(), err)
+	}
+}
+
 func TestHostedDirectDoesNotExposeUpstreamErrorBody(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)

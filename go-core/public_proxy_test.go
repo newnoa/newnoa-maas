@@ -12,9 +12,83 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 )
 
 const publicTestSecret = "public-service-secret-at-least-32-chars"
+
+func TestPublicProxyWaitsAtInferenceUploadCapacity(t *testing.T) {
+	const requests = 100
+	started := make(chan struct{}, requests)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	finish := func() { releaseOnce.Do(func() { close(release) }) }
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			io.WriteString(w, "completed")
+		case <-r.Context().Done():
+		}
+	}))
+	defer gateway.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hostedMeterFixtureAck(t, w, r) {
+			return
+		}
+		io.WriteString(w, `{"hosted":false}`)
+	}))
+	defer api.Close()
+	c := &core{control: api.URL, gateway: gateway.URL}
+	handler, err := c.publicProxyHandler(publicTestSecret, "internal-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var workers sync.WaitGroup
+	defer func() { finish(); workers.Wait() }()
+	results := make(chan *httptest.ResponseRecorder, requests)
+	for i := 0; i < requests; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[]}`))
+			r.Header.Set("Authorization", "Bearer ses_user_aaaaaaaa")
+			r.Header.Set("X-Newnoa-Public-Proxy", publicTestSecret)
+			r.Header.Set("X-Newnoa-Caller-IP", "203.0.113.8")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			results <- w
+		}()
+	}
+	for i := 0; i < 16; i++ {
+		select {
+		case <-started:
+		case response := <-results:
+			t.Fatalf("request completed before capacity opened: HTTP %d %s", response.Code, response.Body)
+		case <-ctx.Done():
+			t.Fatal("gateway did not receive the permitted requests")
+		}
+	}
+	select {
+	case response := <-results:
+		t.Fatalf("request was rejected instead of waiting: HTTP %d %s", response.Code, response.Body)
+	case <-time.After(50 * time.Millisecond):
+	}
+	finish()
+	for i := 0; i < requests; i++ {
+		select {
+		case response := <-results:
+			if response.Code != http.StatusOK || response.Body.String() != "completed" {
+				t.Fatalf("queued request did not complete: HTTP %d %s", response.Code, response.Body)
+			}
+		case <-ctx.Done():
+			t.Fatal("queued requests timed out")
+		}
+	}
+}
 
 func TestPublicProxyRejectsServiceAndHeaderSpoofing(t *testing.T) {
 	c := &core{control: "http://127.0.0.1:1", gateway: "http://127.0.0.1:1"}
@@ -68,7 +142,7 @@ func TestPublicProxyConcurrentBearersStayIsolatedWithoutLocalFiles(t *testing.T)
 			t.Errorf("caller identity lost: %v", v)
 		}
 		if r.URL.Path == "/api/v1/internal/public/models" {
-			io.WriteString(w, `[{"id":"m","model":"upstream-m","modelType":"llm","apiKey":"must-not-leak","endpoint":"must-not-leak"}]`)
+			io.WriteString(w, `[{"id":"m","model":"upstream-m","modelType":"llm","contextWindow":1048576,"apiKey":"must-not-leak","endpoint":"must-not-leak"},{"id":"unknown","model":"upstream-m","callableId":"unknown","contextWindow":null}]`)
 			return
 		}
 		if r.URL.Path != "/api/v1/internal/public/authorize" {
@@ -109,6 +183,20 @@ func TestPublicProxyConcurrentBearersStayIsolatedWithoutLocalFiles(t *testing.T)
 	h.ServeHTTP(w, r)
 	if w.Code != 200 || strings.Contains(w.Body.String(), "must-not-leak") || !strings.Contains(w.Body.String(), `"id":"upstream-m"`) || !strings.Contains(w.Body.String(), `"deploymentId":"m"`) {
 		t.Fatalf("model listing=%d %s", w.Code, w.Body.String())
+	}
+	var catalog struct {
+		Data    []map[string]any `json:"data"`
+		FirstID string           `json:"first_id"`
+		LastID  string           `json:"last_id"`
+		HasMore *bool            `json:"has_more"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &catalog); err != nil || len(catalog.Data) != 2 ||
+		catalog.FirstID != "upstream-m" || catalog.LastID != "unknown" || catalog.HasMore == nil || *catalog.HasMore ||
+		catalog.Data[0]["type"] != "model" || catalog.Data[0]["display_name"] != "upstream-m" ||
+		catalog.Data[0]["max_input_tokens"] != float64(1048576) ||
+		catalog.Data[0]["context_window"] != float64(1048576) || catalog.Data[0]["context_length"] != float64(1048576) ||
+		catalog.Data[1]["context_window"] != nil || catalog.Data[1]["context_length"] != nil || catalog.Data[1]["max_input_tokens"] != nil {
+		t.Fatalf("model context listing: %s (%v)", w.Body.String(), err)
 	}
 	entries, _ := os.ReadDir(home)
 	if len(entries) != 0 || c.history != nil || c.connector != nil {
@@ -275,6 +363,84 @@ func TestPublicProxyBoundsAndProtocolPaths(t *testing.T) {
 	}
 }
 
+func TestPublicProxyRoutesPhoneDiscoveryThroughBoundGateway(t *testing.T) {
+	const model = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	const key = "sk_fixture_consumer"
+	const internal = "fixture-public-control-token-at-least32chars"
+	const raw = `{"model":"` + model + `"}`
+	t.Setenv("NEWNOA_ENV", "dev")
+	t.Setenv("NEWNOA_PUBLIC_GO_SERVER", "")
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		digest, ip, err := peernet.VerifyPublicCaller(internal, "gateway-fixture", r, time.Now())
+		if err != nil || digest != hash([]byte(raw)) || ip != "203.0.113.8" || r.URL.Path != "/v1/phone/lan" ||
+			r.Header.Get("X-Newnoa-Public-Proxy") != "" {
+			t.Errorf("LAN query lost its gateway or caller binding: %+v", err)
+		}
+		_, _ = io.WriteString(w, `{"available":false}`)
+	}))
+	defer gateway.Close()
+	selector := &gatewaySelector{
+		discover: func(_ context.Context, gotKey, gotModel string) ([]gatewayEndpoint, error) {
+			if gotKey != key || gotModel != model {
+				t.Errorf("incorrect routing identity %q, %q", gotKey, gotModel)
+			}
+			return []gatewayEndpoint{{ID: "gateway-fixture", Address: gateway.URL}}, nil
+		},
+		probe: func(context.Context, gatewayEndpoint) (time.Duration, error) { return time.Millisecond, nil },
+	}
+	c := &core{control: "http://127.0.0.1:1", gateway: gateway.URL, gatewaySelector: selector}
+	h, err := c.publicProxyHandler(publicTestSecret, internal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/v1/phone/lan", strings.NewReader(raw))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+key)
+	r.Header.Set("X-Newnoa-Public-Proxy", publicTestSecret)
+	r.Header.Set("X-Newnoa-Caller-IP", "203.0.113.8")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || w.Body.String() != `{"available":false}` {
+		t.Fatalf("LAN query status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestPublicProxyRejectsInvalidPhoneRequestsBeforeGatewaySelection(t *testing.T) {
+	t.Setenv("NEWNOA_ENV", "dev")
+	t.Setenv("NEWNOA_PUBLIC_GO_SERVER", "")
+	c := &core{
+		control: "http://127.0.0.1:1",
+		gateway: "http://127.0.0.1:1",
+		gatewaySelector: &gatewaySelector{
+			discover: func(context.Context, string, string) ([]gatewayEndpoint, error) {
+				t.Error("invalid request reached gateway selection")
+				return nil, nil
+			},
+		},
+	}
+	h, err := c.publicProxyHandler(publicTestSecret, "fixture-public-control-token-at-least32chars")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, route, body, message string }{
+		{"uncanonical model", "/v1/phone/lan", `{"model":"fixture"}`, "invalid phone LAN route query"},
+		{"no operation ID", "/v1/phone/lan/prepare", `{"model":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}`, "idempotency key required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.route, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer sk_fixture_consumer")
+			req.Header.Set("X-Newnoa-Public-Proxy", publicTestSecret)
+			req.Header.Set("X-Newnoa-Caller-IP", "203.0.113.8")
+			out := httptest.NewRecorder()
+			h.ServeHTTP(out, req)
+			if out.Code != http.StatusBadRequest || strings.TrimSpace(out.Body.String()) != tc.message {
+				t.Fatalf("invalid query produced %d %q", out.Code, out.Body.String())
+			}
+		})
+	}
+}
+
 func TestPublicProxyRejectsMalformedAuthorizationResponse(t *testing.T) {
 	reached := false
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true }))
@@ -297,6 +463,15 @@ func TestLocalProxyTrustedJavaBearerOverridesOnlyItsOwnRequest(t *testing.T) {
 	t.Setenv("NEWNOA_PUBLIC_PROXY_SECRET", publicTestSecret)
 	t.Setenv("NEWNOA_INTERNAL_TOKEN", "internal-test")
 	publicAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/internal/public/models" {
+			var request struct{ Secret string }
+			if r.Header.Get("Authorization") != "Bearer internal-test" || json.NewDecoder(r.Body).Decode(&request) != nil ||
+				request.Secret != "nn_local_agent_key_aaaa" {
+				t.Error("public catalog caller identity changed")
+			}
+			io.WriteString(w, `[{"id":"public-id","model":"public-model","contextWindow":1048576}]`)
+			return
+		}
 		if r.URL.Path != "/api/v1/internal/public/authorize" || r.Header.Get("Authorization") != "Bearer internal-test" {
 			t.Errorf("unexpected private API request %s", r.URL.Path)
 		}
@@ -325,6 +500,16 @@ func TestLocalProxyTrustedJavaBearerOverridesOnlyItsOwnRequest(t *testing.T) {
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Newnoa-Public-Proxy") != "" {
 			t.Error("service secret leaked")
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			if r.URL.RawQuery != "" {
+				t.Error("catalog format was forwarded to the ordinary gateway")
+			}
+			if r.Header.Get("Authorization") != "Bearer ses_local_saved_session" || r.Header.Get("X-Api-Key") != "nn_local_agent_key_aaaa" {
+				t.Error("local catalog caller identity changed")
+			}
+			io.WriteString(w, `{"object":"list","data":[{"id":"local-model","context_window":262144,"context_length":262144}]}`)
+			return
 		}
 		io.WriteString(w, r.Header.Get("Authorization")+"/"+r.Header.Get("X-Api-Key"))
 	}))
@@ -357,7 +542,7 @@ func TestLocalProxyTrustedJavaBearerOverridesOnlyItsOwnRequest(t *testing.T) {
 		}(bearer)
 	}
 	group.Wait()
-	for _, service := range []string{"", "wrong"} {
+	for _, service := range []string{"", "wrong", publicTestSecret} {
 		r, _ := http.NewRequest("GET", local.proxyBaseURL()+"/v1/models", nil)
 		r.Header.Set("Authorization", "Bearer nn_local_agent_key_aaaa")
 		if service != "" {
@@ -369,12 +554,48 @@ func TestLocalProxyTrustedJavaBearerOverridesOnlyItsOwnRequest(t *testing.T) {
 		}
 		body, _ := io.ReadAll(response.Body)
 		response.Body.Close()
-		if service == "" {
-			if response.StatusCode != 200 || string(body) != "Bearer ses_local_saved_session/nn_local_agent_key_aaaa" {
-				t.Fatalf("local identity changed: %d %s", response.StatusCode, body)
+		switch service {
+		case "":
+			if response.StatusCode != 200 || !strings.Contains(string(body), `"context_window":262144`) {
+				t.Fatalf("local catalog lost model context: %d %s", response.StatusCode, body)
 			}
-		} else if response.StatusCode != 401 {
-			t.Fatalf("invalid service secret fell back to local identity: %d %s", response.StatusCode, body)
+		case publicTestSecret:
+			if response.StatusCode != 200 || !strings.Contains(string(body), `"context_window":1048576`) {
+				t.Fatalf("public catalog lost model context: %d %s", response.StatusCode, body)
+			}
+		default:
+			if response.StatusCode != 401 {
+				t.Fatalf("invalid service secret fell back to local identity: %d %s", response.StatusCode, body)
+			}
+		}
+	}
+	for _, test := range []struct {
+		service, query, id string
+		window             int
+	}{
+		{"", "format=codex&client_version=0.170.0", "local-model", 262144},
+		{publicTestSecret, "format=codex", "public-model", 1048576},
+	} {
+		r, _ := http.NewRequest("GET", local.proxyBaseURL()+"/v1/models?"+test.query, nil)
+		r.Header.Set("Authorization", "Bearer nn_local_agent_key_aaaa")
+		if test.service != "" {
+			r.Header.Set("X-Newnoa-Public-Proxy", test.service)
+		}
+		response, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var listing struct {
+			Models []struct {
+				Slug          string `json:"slug"`
+				ContextWindow int    `json:"context_window"`
+			} `json:"models"`
+		}
+		err = json.NewDecoder(response.Body).Decode(&listing)
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK || err != nil || len(listing.Models) != 1 ||
+			listing.Models[0].Slug != test.id || listing.Models[0].ContextWindow != test.window {
+			t.Fatalf("Codex catalog: %d %+v (%v)", response.StatusCode, listing, err)
 		}
 	}
 	if local.publicStateless || local.publicInternalToken != "" || local.proxySession != "ses_local_saved_session" {

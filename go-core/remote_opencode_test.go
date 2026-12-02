@@ -52,6 +52,8 @@ func TestRemoteOpenCodeNative(t *testing.T) {
 	}
 	const probeSecret = "nref_opencode_acp_probe_fixture_123456789"
 	const secret = "rla_opencode_acp_fixture_only_0123456789"
+	const switchedAlias = "fixture-opencode-switched"
+	var switchedRequests atomic.Int64
 	var hold atomic.Bool
 	cancelled := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,9 +68,12 @@ func TestRemoteOpenCodeNative(t *testing.T) {
 				Content json.RawMessage
 			}
 		}
-		if json.NewDecoder(r.Body).Decode(&in) != nil || in.Model != "fixture-alias" {
+		if json.NewDecoder(r.Body).Decode(&in) != nil || (in.Model != "fixture-alias" && in.Model != switchedAlias) {
 			http.Error(w, "unexpected model", http.StatusBadRequest)
 			return
+		}
+		if in.Model == switchedAlias {
+			switchedRequests.Add(1)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if hold.Load() {
@@ -109,8 +114,14 @@ func TestRemoteOpenCodeNative(t *testing.T) {
 	}
 	var nativeID string
 	for i := 0; i < 2; i++ {
+		launch := ctx
+		if i > 0 {
+			site, _ := ctx.Value(remoteSiteLaunchKey{}).(remoteSiteLaunch)
+			site.Alias = switchedAlias
+			launch = context.WithValue(ctx, remoteSiteLaunchKey{}, site)
+		}
 		events := make(chan remoteProviderEvent, 32)
-		p, err := startRemoteProvider(ctx, "opencode", cwd, nativeID, func(e remoteProviderEvent) { events <- e })
+		p, err := startRemoteProvider(launch, "opencode", cwd, nativeID, func(e remoteProviderEvent) { events <- e })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,6 +175,9 @@ func TestRemoteOpenCodeNative(t *testing.T) {
 		if err := p.Close(); err != nil || output.String() != "ACP_OK" || accepted != 1 {
 			t.Fatalf("turn %d did not produce exactly one receipt and reply: receipts=%d reply=%q err=%v", i+1, accepted, output.String(), err)
 		}
+	}
+	if switchedRequests.Load() == 0 {
+		t.Fatal("OpenCode resumed without using the selected model")
 	}
 }
 

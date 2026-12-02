@@ -19,7 +19,12 @@ const PublicCallerIPHeader = "X-Newnoa-Public-Caller-IP"
 const PublicCallerProofTTL = 30 * time.Second
 
 func publicCallerMessage(gateway string, r *http.Request, digest, caller, expires string) ([]byte, error) {
-	if gateway == "" || len(gateway) > 80 || r.Method != "POST" || !strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.RawQuery != "" || r.URL.ForceQuery || net.ParseIP(caller) == nil {
+	_, _, videoRead := VideoTaskPath(r.URL.Path)
+	_, _, _, musicRead := MusicTaskPath(r.URL.Path, r.URL.RawQuery)
+	gemini, _ := ParseGeminiRequest(r.Method, r.URL)
+	legacy := strings.HasPrefix(r.URL.Path, "/v1/") && (r.URL.RawQuery == "" || musicRead) &&
+		(r.Method == http.MethodPost || r.Method == http.MethodGet && (videoRead || musicRead))
+	if gateway == "" || len(gateway) > 80 || !(legacy || gemini.IsInference()) || r.URL.ForceQuery || net.ParseIP(caller) == nil {
 		return nil, errors.New("invalid public caller binding")
 	}
 	for _, name := range []string{"Authorization", "Content-Type", "Idempotency-Key"} {
@@ -35,7 +40,11 @@ func publicCallerMessage(gateway string, r *http.Request, digest, caller, expire
 	if err != nil || len(decoded) != sha256.Size {
 		return nil, errors.New("invalid public caller body digest")
 	}
-	return json.Marshal([]string{"newnoa-public-caller-v1", gateway, r.Method, r.URL.Path, authorization, r.Header.Get("Content-Type"), r.Header.Get("Idempotency-Key"), caller, digest, expires})
+	path := r.URL.Path
+	if r.URL.RawQuery != "" {
+		path += "?" + r.URL.RawQuery
+	}
+	return json.Marshal([]string{"newnoa-public-caller-v1", gateway, r.Method, path, authorization, r.Header.Get("Content-Type"), r.Header.Get("Idempotency-Key"), caller, digest, expires})
 }
 
 // The service token stays local. Only a short-lived, destination/request-bound HMAC crosses TLS.

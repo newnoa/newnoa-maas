@@ -121,6 +121,10 @@ func (c *core) remoteForAccount(owner string) (*remoteManager, error) {
 		if err != nil {
 			return selection, err
 		}
+		if binding, ok := ctx.Value(remoteSessionModelKey{}).(remotePayload); ok &&
+			(binding.KeyID != selection.KeyID || binding.ModelID != selection.Model) {
+			selection = withRemoteSessionModel(selection, binding)
+		}
 		if agent == "hermes-agent" {
 			selection, err = c.remoteHermesContext(ctx, session, selection)
 			if err != nil {
@@ -409,7 +413,7 @@ func (c *core) authorizeRemoteExecutor(m *remoteManager, agent, session string) 
 		e.State = "authorizing"
 		e.Version = info.Version
 		e.Capabilities = info.Capabilities
-		e.Capabilities["modelChange"] = agent == "codex" || agent == "claude-cli"
+		e.Capabilities["modelChange"] = info.Capabilities["resume"] && remoteModelSwitchSupported(agent)
 		e.Error = ""
 	}
 	m.changedLocked(nil, "", "executor.authorization", map[string]any{"agent": agent, "authorized": e.Authorized})

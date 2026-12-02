@@ -170,6 +170,17 @@ type peerConnection struct {
 	fallback  *peerFallback
 }
 
+func connectPeerLAN(ctx context.Context, route peerRoute, transport *http.Transport) (*peerConnection, error) {
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := probePeer(probeCtx, client, route); err != nil {
+		transport.CloseIdleConnections()
+		return nil, err
+	}
+	return &peerConnection{client: client, url: route.URL, path: "direct", close: transport.CloseIdleConnections}, nil
+}
+
 func connectPeer(ctx context.Context, route peerRoute, deploymentID, consumerKey string, record func(*peerFallback) error, overlays ...*peerOverlayManager) (connection *peerConnection, resultErr error) {
 	return connectPeerPolicy(ctx, route, deploymentID, consumerKey, record, "auto", overlays...)
 }
@@ -179,19 +190,20 @@ func connectPeerPolicy(ctx context.Context, route peerRoute, deploymentID, consu
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	err = errors.New("LAN disabled by transport policy")
 	if policy == "auto" {
-		err = probePeer(probeCtx, client, route)
+		lan, lanErr := connectPeerLAN(ctx, route, transport)
+		if lanErr == nil {
+			return lan, nil
+		}
+		err = lanErr
 	}
-	cancel()
-	if err == nil {
-		return &peerConnection{client: client, url: route.URL, path: "direct", close: transport.CloseIdleConnections}, nil
-	}
-	transport.CloseIdleConnections()
 	diagnostic := &peerFallback{ID: randomToken(), DeploymentID: deploymentID, NodeID: route.NodeID, Epoch: route.Epoch, StartedAt: time.Now().UTC(), Status: "attempting", Sequence: 1}
-	diagnostic.event("direct", "probe_failed", err.Error())
+	if policy == "auto" {
+		diagnostic.event("direct", "probe_failed", err.Error())
+	} else {
+		diagnostic.event("direct", "policy_skipped", err.Error())
+	}
 	var session *overlaySession
 	if policy != "frp" && len(overlays) > 0 && overlays[0] != nil {
 		var setupErr error
@@ -235,6 +247,8 @@ func connectPeerPolicy(ctx context.Context, route peerRoute, deploymentID, consu
 			release()
 			diagnostic.Events = append(diagnostic.Events, session.diagnostic()...)
 		}
+	} else if policy == "frp" {
+		diagnostic.event("easytier", "policy_skipped", "EasyTier disabled by transport policy")
 	} else {
 		diagnostic.event("easytier", "manager_unavailable", "EasyTier manager is not configured")
 	}
@@ -277,7 +291,7 @@ func connectPeerPolicy(ctx context.Context, route peerRoute, deploymentID, consu
 		}
 	}()
 	// Establish the encrypted FRP mapping before reserving or sending inference.
-	probeCtx, cancel = context.WithTimeout(ctx, 20*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	select {
 	case peerTunnelSlots <- struct{}{}:
@@ -299,7 +313,7 @@ func connectPeerPolicy(ctx context.Context, route peerRoute, deploymentID, consu
 		return nil, err
 	}
 	transport.TLSHandshakeTimeout = 15 * time.Second
-	client = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for probeCtx.Err() == nil {
 		err = probePeer(probeCtx, client, route)
 		if err == nil {

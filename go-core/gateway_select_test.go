@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -49,6 +50,40 @@ func TestNamedModelIsPreservedForAuthorizedServerSelection(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if selected != "gpt-6-astra" || response.Code != 200 {
 		t.Fatalf("selected model %q, status %d", selected, response.Code)
+	}
+}
+
+func TestGeminiModelPathSelectsAuthorizedGateway(t *testing.T) {
+	const path = "/v1beta/models/gpt-test:streamGenerateContent"
+	const body = `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`
+	const key = "nn_fixture_user_api_key"
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || string(raw) != body || r.URL.Path != path || r.URL.RawQuery != "alt=sse" {
+			t.Errorf("changed Gemini wire request: %s %v", r.URL, err)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+	var selected, caller string
+	selector := newGatewaySelector(gateway.URL)
+	selector.discover = func(_ context.Context, key, model string) ([]gatewayEndpoint, error) {
+		selected, caller = model, key
+		return []gatewayEndpoint{{ID: "fixture", Address: gateway.Listener.Addr().String()}}, nil
+	}
+	selector.probe = func(context.Context, gatewayEndpoint) (time.Duration, error) { return time.Millisecond, nil }
+	handler, err := privateInferenceWithSelector(gateway.URL, gateway.URL, selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, path+"?alt=sse", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer ses_fixture")
+	r.Header.Set("X-Api-Key", key)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if selected != "gpt-test" || caller != key || w.Code != http.StatusOK {
+		t.Fatalf("selected model %q, credential propagated %v, status %d", selected, caller != "", w.Code)
 	}
 }
 
@@ -392,4 +427,94 @@ func TestGatewaySelectorDiscoveryUsesCurrentUserKeyAndCachesProbeResult(t *testi
 	if discoveryCalls != 1 || probes != 1 {
 		t.Fatalf("calls: discovery=%d probes=%d, expected short cache", discoveryCalls, probes)
 	}
+}
+
+func TestGatewaySelectorCoalescesDiscoveryForSameAuthorization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var discoveries atomic.Int32
+		var probes atomic.Int32
+		allowDiscovery := make(chan struct{})
+		selector := gatewaySelector{
+			discover: func(ctx context.Context, _ string, _ string) ([]gatewayEndpoint, error) {
+				discoveries.Add(1)
+				select {
+				case <-allowDiscovery:
+					return []gatewayEndpoint{{ID: "eligible", Address: "172.29.250.9:18091"}}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+			probe: func(context.Context, gatewayEndpoint) (time.Duration, error) {
+				probes.Add(1)
+				return time.Millisecond, nil
+			},
+		}
+		key := "nn_" + strings.Repeat("a", 40)
+		const requests = 16
+		result := make(chan bool, requests)
+		for i := 0; i < requests; i++ {
+			go func() {
+				got, ok := selector.selectGatewayForModel(t.Context(), key, "same-model")
+				result <- ok && got.ID == "eligible"
+			}()
+		}
+		synctest.Wait()
+		if got := discoveries.Load(); got != 1 {
+			t.Errorf("same key and model started %d discoveries, want 1", got)
+		}
+		close(allowDiscovery)
+		for i := 0; i < requests; i++ {
+			if !<-result {
+				t.Error("request did not receive the authorized gateway")
+			}
+		}
+		if got := probes.Load(); got != 1 {
+			t.Errorf("same gateway was probed %d times, want 1", got)
+		}
+	})
+}
+
+func TestGatewaySelectorCanceledCallerDoesNotAbortOtherSessionsOrSharedRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		allowDiscovery := make(chan struct{})
+		selector := gatewaySelector{
+			discover: func(ctx context.Context, _ string, _ string) ([]gatewayEndpoint, error) {
+				select {
+				case <-allowDiscovery:
+					session := ctx.Value(gatewaySessionContext{}).(string)
+					return []gatewayEndpoint{{ID: session, Address: "172.29.250.9:18091"}}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+			probe: func(context.Context, gatewayEndpoint) (time.Duration, error) { return time.Millisecond, nil },
+		}
+		key := "nn_" + strings.Repeat("a", 40)
+		lookup := func(ctx context.Context, result chan<- string) {
+			endpoint, _ := selector.selectGatewayForModel(ctx, key, "model")
+			result <- endpoint.ID
+		}
+		firstSession := context.WithValue(t.Context(), gatewaySessionContext{}, "session-a")
+		lead, cancel := context.WithCancel(firstSession)
+		defer cancel()
+		canceled := make(chan string, 1)
+		go lookup(lead, canceled)
+		synctest.Wait()
+		waiting := make(chan string, 1)
+		otherSession := make(chan string, 1)
+		go lookup(firstSession, waiting)
+		go lookup(context.WithValue(t.Context(), gatewaySessionContext{}, "session-b"), otherSession)
+		synctest.Wait()
+		cancel()
+		if got := <-canceled; got != "" {
+			t.Errorf("canceled lookup selected %q", got)
+		}
+		close(allowDiscovery)
+		if got := <-waiting; got != "session-a" {
+			t.Errorf("shared refresh lost session-a, got %q", got)
+		}
+		if got := <-otherSession; got != "session-b" {
+			t.Errorf("refresh crossed session boundary, got %q", got)
+		}
+	})
 }

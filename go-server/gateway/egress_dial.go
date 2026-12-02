@@ -4,8 +4,24 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"time"
 )
+
+func phoneLANDialer(allow []string) func(context.Context, string, string) (net.Conn, error) {
+	dialer := safeDialer{allow: allow, timeout: 3 * time.Second}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil || ip.Zone() != "" || !ip.Unmap().IsPrivate() {
+			return nil, errors.New("phone LAN address must be a private IP literal")
+		}
+		return dialer.DialContext(ctx, network, address)
+	}
+}
 
 type safeDialer struct {
 	allow   []string

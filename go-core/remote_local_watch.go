@@ -29,7 +29,7 @@ func (c *core) remoteLocalFiles() []remoteFileStamp {
 		}
 		stamps = append(stamps, stamp)
 	}
-	for _, agent := range []string{"codex", "claude-cli", "pi-agent", "openclaw", "hermes-agent", "opencode"} {
+	for _, agent := range []string{"codex", "claude-cli", "pi-agent", "openclaw", "hermes-agent", "opencode", grokAgent} {
 		config, journal, err := c.agentPaths(agent)
 		if err == nil {
 			add(config)

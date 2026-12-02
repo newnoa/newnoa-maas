@@ -16,7 +16,7 @@ type agentCapabilities struct {
 
 func agentOperation(agent string) (string, agentCapabilities) {
 	switch agent {
-	case "", "codex", "claude-cli", "claude-desktop":
+	case "", "codex", "claude-cli", "claude-desktop", grokAgent:
 		return "replace", agentCapabilities{Replace: true, Restore: true}
 	case "opencode", "openclaw", "pi-agent", "hermes-agent", "hana-agent":
 		return "add", agentCapabilities{Add: true, MultipleKeys: true, Restore: true, ProviderList: true}
@@ -65,7 +65,7 @@ func (c *core) managedConnectionJournal(agent string, raw []byte, existed bool) 
 	if err != nil {
 		return nil, err
 	}
-	if agent != "codex" && agent != "hermes-agent" && agent != "claude-cli" && agent != "claude-desktop" && agent != "openclaw" && agent != "opencode" {
+	if agent != "codex" && agent != "hermes-agent" && agent != "claude-cli" && agent != "claude-desktop" && agent != "openclaw" && agent != "opencode" && agent != grokAgent {
 		return nil, errors.New("restore the previous change first")
 	}
 	var j journal

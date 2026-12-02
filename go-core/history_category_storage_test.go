@@ -499,7 +499,7 @@ func TestHistoryCategoryVerificationUsesPrimaryKeysAndFastReopen(t *testing.T) {
 	if _, e = s.db.Exec("CREATE UNIQUE INDEX test_source_pk ON nn_history_records(viewer,scope,id)"); e != nil {
 		t.Fatal(e)
 	}
-	rows, e := s.db.Query("EXPLAIN QUERY PLAN "+historyCategoryBatchSQL(true), "viewer", "own", "00064")
+	rows, e := s.db.Query("EXPLAIN QUERY PLAN "+historyCategoryBatchSQL(true, true), "viewer", "own", "00064")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -564,6 +564,46 @@ func TestHistoryCategoryVerificationUsesPrimaryKeysAndFastReopen(t *testing.T) {
 	}
 }
 
+func TestHistoryCategoryRawBatchRejectsAnInconsistentExistingDestination(t *testing.T) {
+	ctx := context.Background()
+	config := defaultHistoryDatabase(t.TempDir())
+	sourceRepo, err := openSQLHistory(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := sourceRepo.(*sqlHistoryRepository)
+	defer source.Close()
+	// Initialize the leaf and location schema, then recreate a legacy source.
+	if _, err = source.db.Exec("DROP VIEW nn_history_records; CREATE TABLE nn_history_records AS SELECT * FROM nn_history_text_records WHERE 0; CREATE UNIQUE INDEX fixture_source_pk ON nn_history_records(viewer,scope,id)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.db.Exec(`INSERT INTO nn_history_records(` + historyRecordColumns + `) VALUES
+		('viewer','own','raw','2026-11-26','raw','','','{"request":"original"}','{"modelCategory":"text"}','',0,'','','','','','','text',2,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = source.db.Exec(`DROP TRIGGER nn_history_text_records_identity_insert;
+		DROP TRIGGER nn_history_text_records_identity_update;
+		INSERT INTO nn_history_text_records SELECT * FROM nn_history_records;
+		UPDATE nn_history_text_records SET payload='{"request":"wrong"}' WHERE id='raw'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := source.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = copySQLiteHistoryRows(ctx, tx, "text", []any{"viewer", "own", "raw"}); err == nil {
+		tx.Rollback()
+		t.Fatal("migration accepted an inconsistent existing destination")
+	}
+	if err = tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	var locations int
+	if err = source.db.QueryRow("SELECT count(*) FROM nn_history_record_locations WHERE id='raw'").Scan(&locations); err != nil || locations != 0 {
+		t.Fatalf("failed batch left a location: %d, %v", locations, err)
+	}
+}
+
 func TestHistoryCategoryFinalVerificationRejectsMissingIdentityAndChangedBody(t *testing.T) {
 	ctx := context.Background()
 	c := defaultHistoryDatabase(t.TempDir())
@@ -617,7 +657,7 @@ func TestSpeechReportingKeepsMultimodalChatInText(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer repo.Close()
-	for _, kind := range []string{"asr", "llm", "image"} {
+	for _, kind := range []string{"asr", "music", "llm", "image"} {
 		category := "text"
 		if kind == "image" {
 			category = "image"
@@ -627,10 +667,72 @@ func TestSpeechReportingKeepsMultimodalChatInText(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for category, kind := range map[string]string{"audio": "asr", "text": "llm", "image": "image"} {
+	if err := repo.Enrich(ctx, "viewer", "own", "music", map[string]any{"modelType": "music", "modelCategory": "audio", "billingMode": "PER_REQUEST", "pointsPerRequest": "54.000000", "musicOperation": "music", "musicMaxMode": false, "requestCount": 1}); err != nil {
+		t.Fatal(err)
+	}
+	record, err := repo.Get(ctx, "viewer", "own", "music")
+	if err != nil || record["modelCategory"] != "audio" || record["musicOperation"] != "music" || record["musicMaxMode"] != false || record["pointsPerRequest"] != "54.000000" || record["requestCount"] != float64(1) {
+		t.Fatalf("music enrichment: %#v %v", record, err)
+	}
+	audio, err := repo.Query(ctx, "viewer", historyQuery{Scope: "own", ModelCategory: "audio"})
+	if err != nil || len(audio.Items) != 2 {
+		t.Fatalf("audio group: %v %v", audio.Items, err)
+	}
+	for category, kind := range map[string]string{"asr": "asr", "music": "music", "text": "llm", "image": "image"} {
 		result, err := repo.Query(ctx, "viewer", historyQuery{Scope: "own", ModelCategory: category})
 		if err != nil || len(result.Items) != 1 || result.Items[0]["modelType"] != kind {
 			t.Fatalf("%s: %v %v", category, result.Items, err)
 		}
+	}
+}
+
+func TestHistoryCategoryMigrationClaimsAnIdenticalExistingDestination(t *testing.T) {
+	ctx := context.Background()
+	config := defaultHistoryDatabase(t.TempDir())
+	repo, err := openSQLHistory(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := repo.(*sqlHistoryRepository).db
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// A previous build may have copied the row without committing its location.
+	_, err = db.Exec(`DROP VIEW nn_history_records;
+		CREATE TABLE nn_history_records AS SELECT * FROM nn_history_text_records WHERE 0;
+		CREATE UNIQUE INDEX fixture_source_pk ON nn_history_records(viewer,scope,id);
+		DROP TRIGGER nn_history_text_records_identity_insert;`)
+	if err != nil {
+		repo.Close()
+		t.Fatal(err)
+	}
+	const id = "[TEST] previously copied raw row"
+	const body = `{"request":"原文","response":"unchanged"}`
+	metadata := fmt.Sprintf(`{"modelCategory":"text","id":%q,"createdAt":%q,"pointsConsumed":"0.000000"}`, id, now)
+	_, err = db.Exec(`INSERT INTO nn_history_records(`+historyRecordColumns+`) VALUES
+		('owner','own',?,?,?,'','',?,?,'',0,'','','','','','','text',2,0);
+		INSERT INTO nn_history_text_records SELECT * FROM nn_history_records;`, id, now, id, body, metadata)
+	if err != nil {
+		repo.Close()
+		t.Fatal(err)
+	}
+	if err := repo.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := openSQLHistory(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	got, err := recovered.Get(ctx, "owner", "own", id)
+	if err != nil || got["request"] != "原文" || got["response"] != "unchanged" || got["pointsConsumed"] != "0.000000" {
+		t.Fatalf("recovered row lost its original body or accounting metadata: %v, %v", got, err)
+	}
+	db = recovered.(*sqlHistoryRepository).db
+	var category, sourceKind string
+	if err := db.QueryRow(`SELECT model_category FROM nn_history_record_locations WHERE viewer='owner' AND scope='own' AND id=?`, id).Scan(&category); err != nil || category != "text" {
+		t.Fatalf("missing recovered text location: %q, %v", category, err)
+	}
+	if err := db.QueryRow(`SELECT type FROM sqlite_master WHERE name='nn_history_records'`).Scan(&sourceKind); err != nil || sourceKind != "view" {
+		t.Fatalf("verified source table was not retired: %q, %v", sourceKind, err)
 	}
 }

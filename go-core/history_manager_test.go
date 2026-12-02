@@ -530,6 +530,75 @@ func TestHistoryColdInitializationDoesNotBlockInference(t *testing.T) {
 	}
 }
 
+func TestHistoryAccountPublicationReplaysLateColdCapture(t *testing.T) {
+	home := t.TempDir()
+	account := "00000000-0000-0000-0000-000000000001"
+	configureTestHistorySQLite(t, home, account)
+	h, err := openChatHistory(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.db.Close()
+	manager, err := newHistoryCoordinator(home, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// A cold writer holds this read lock until its pending event is durable.
+	manager.childrenMu.RLock()
+	locked := true
+	defer func() {
+		if locked {
+			manager.childrenMu.RUnlock()
+		}
+	}()
+	type result struct {
+		child *historyManager
+		err   error
+	}
+	ready := make(chan result, 1)
+	go func() {
+		child, err := manager.forAccount(account)
+		ready <- result{child, err}
+	}()
+	// Once a second read lock is unavailable, initialization is trying to
+	// publish the child and has already replayed the existing pending events.
+	for manager.childrenMu.TryRLock() {
+		manager.childrenMu.RUnlock()
+		select {
+		case outcome := <-ready:
+			t.Fatalf("initialization returned before publication: %v", outcome.err)
+		case <-ctx.Done():
+			t.Fatal("account did not reach publication", ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	payload := map[string]any{"id": "late-capture", "model": "m", "createdAt": time.Now().UTC().Format(time.RFC3339Nano)}
+	encoded, err := h.encodeBody(ctx, "pending", account, "own", "late-capture", payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = queueEncodedHistoryEvent(ctx, h.db.DB, account, "own", "record", "late-capture", payload, encoded); err != nil {
+		t.Fatal(err)
+	}
+	manager.childrenMu.RUnlock()
+	locked = false
+	select {
+	case outcome := <-ready:
+		if outcome.err != nil {
+			t.Fatal(outcome.err)
+		}
+		defer outcome.child.store.Close()
+		if _, err = outcome.child.store.Get(ctx, account, "own", "late-capture"); err != nil {
+			t.Fatal("capture was not indexed before publishing the account", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("account initialization stalled", ctx.Err())
+	}
+}
+
 func TestHistoryUpgradeFromTrueLegacyJournalKeepsAllRows(t *testing.T) {
 	home := t.TempDir()
 	account := "00000000-0000-0000-0000-000000000001"

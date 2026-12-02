@@ -66,8 +66,15 @@ func (h *chatHistory) hydrateConsumption(ctx context.Context, account, id, autho
 	if authorization == "" || h.manager == nil {
 		return errors.New("consumption authorization unavailable")
 	}
+	m, err := h.manager.forAccount(account)
+	if err != nil {
+		return err
+	}
+	if m.recordingDisabled() {
+		return errHistoryDisabled
+	}
 	var request, raw string
-	err := h.db.QueryRowContext(ctx, "SELECT p.request_id,e.payload FROM history_consumption_pending p JOIN exchanges e ON e.account=p.account AND e.id=p.id WHERE p.account=? AND p.id=? AND e.deleted_at IS NULL", account, id).Scan(&request, &raw)
+	err = h.db.QueryRowContext(ctx, "SELECT p.request_id,e.payload FROM history_consumption_pending p JOIN exchanges e ON e.account=p.account AND e.id=p.id WHERE p.account=? AND p.id=? AND e.deleted_at IS NULL", account, id).Scan(&request, &raw)
 	if err == sql.ErrNoRows {
 		_, err = h.db.ExecContext(ctx, "DELETE FROM history_consumption_pending WHERE account=? AND id=?", account, id)
 		return err
@@ -92,10 +99,6 @@ func (h *chatHistory) hydrateConsumption(ctx context.Context, account, id, autho
 		return err
 	}
 	mergeHistoryTrustedMetadata(value, snapshot)
-	m, err := h.manager.forAccount(account)
-	if err != nil {
-		return err
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.config.Engine == "off" {

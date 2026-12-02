@@ -73,3 +73,20 @@ func TestAgentVersionMissingAndKnownFormats(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentVersionFindsGrokInItsOwnProfileWhenMissingFromPath(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	home := t.TempDir()
+	binary := filepath.Join(home, ".grok", "bin", "grok")
+	if err := os.MkdirAll(filepath.Dir(binary), 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\ntest \"$1\" = --version || exit 5\nprintf '%s\\n' '" + grokRemoteVersion + "'\n"
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	result := newCore(home, "").agentVersion(grokAgent)
+	if result.State != "detected" || result.ProductVersion != grokRemoteVersion || result.Executable != binary {
+		t.Fatalf("unexpected Grok version metadata: %+v", result)
+	}
+}

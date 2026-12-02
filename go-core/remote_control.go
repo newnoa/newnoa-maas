@@ -13,6 +13,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/user"
@@ -270,9 +271,9 @@ func newRemoteManager(home, owner string) (*remoteManager, error) {
 		cancel()
 		return nil, err
 	}
-	for _, agent := range []string{"codex", "claude-cli", "pi-agent", "openclaw", "hermes-agent", "opencode"} {
+	for _, agent := range []string{"codex", "claude-cli", "pi-agent", "openclaw", "hermes-agent", "opencode", grokAgent} {
 		m.executors[agent] = &remoteExecutor{Agent: agent, State: "unsupported", Capabilities: map[string]bool{}, Error: "Remote adapter has not been verified"}
-		if agent == "codex" || agent == "claude-cli" || agent == "pi-agent" || agent == "opencode" && remoteOpenCodePlatform() || agent == "hermes-agent" && remoteHermesPinnedVersion(runtime.GOOS) != "" || agent == "openclaw" && remoteOpenClawPlatform() {
+		if agent == "codex" || agent == "claude-cli" || agent == "pi-agent" || agent == grokAgent && remoteGrokPlatform() || agent == "opencode" && remoteOpenCodePlatform() || agent == "hermes-agent" && remoteHermesPinnedVersion(runtime.GOOS) != "" || agent == "openclaw" && remoteOpenClawPlatform() {
 			m.executors[agent].Supported = true
 			m.executors[agent].State = "unavailable"
 			m.executors[agent].Error = "Authorize this executor with a real conversation probe"
@@ -667,16 +668,24 @@ func (m *remoteManager) perform(j remoteJob) {
 	if c.Type == "session.resume" {
 		nativeID = remoteNativeResumeID(s)
 	}
+	var modelBinding remotePayload
+	if c.Type == "session.resume" && s.Source == "newnoa" && remoteUsesSessionModel(agent) &&
+		nodePattern.MatchString(s.ConfiguredKeyID) && nodePattern.MatchString(s.ConfiguredModelID) {
+		modelBinding = remotePayload{KeyID: s.ConfiguredKeyID, ModelID: s.ConfiguredModelID}
+	}
 	generation := m.generations[s.ID]
 	m.mu.Unlock()
 	detachOnStop := agent == "claude-cli" || agent == "hermes-agent"
 	deadline := 30 * time.Second
-	if remoteACPAgent(remoteProviderBinary(agent)) && (c.Type == "session.create" || c.Type == "session.resume") {
+	if remoteACPAgent(remoteProviderBinary(agent)) && (c.Type == "session.create" || c.Type == "session.resume" || c.Type == "model.change") {
 		deadline = 70 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, deadline)
 	defer cancel()
 	ctx = context.WithValue(ctx, remoteCommandAuthorityKey{}, j.validate)
+	if modelBinding.ModelID != "" {
+		ctx = context.WithValue(ctx, remoteSessionModelKey{}, modelBinding)
+	}
 	var err error
 	var result map[string]any
 	err = remoteCheckAuthority(ctx)
@@ -750,7 +759,9 @@ func (m *remoteManager) perform(j remoteJob) {
 				s.State = "idle"
 				s.Error = ""
 				if site, ok := ctx.Value(remoteSiteLaunchKey{}).(remoteSiteLaunch); ok {
-					s.ConfiguredModel = site.Alias
+					if s.ConfiguredModel == "" || s.ConfiguredModelID != site.Model || s.ConfiguredKeyID != site.KeyID {
+						s.ConfiguredModel = site.Alias
+					}
 					s.ConfiguredModelID = site.Model
 					s.ConfiguredKeyID = site.KeyID
 					s.Source = "newnoa"
@@ -1191,6 +1202,11 @@ func (m *remoteManager) snapshotLocked() map[string]any {
 	sessions := make([]*remoteSession, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		session := *s
+		if executor := m.executors[s.Agent]; executor != nil && executor.Supported && executor.Authorized &&
+			s.Capabilities["resume"] && remoteModelSwitchSupported(s.Agent) {
+			session.Capabilities = maps.Clone(s.Capabilities)
+			session.Capabilities["modelChange"] = true
+		}
 		session.Error = remotePublicMessage(s.Error)
 		session.MessageCount = len(s.Messages)
 		if s.State == "running" {
@@ -1210,9 +1226,13 @@ func (m *remoteManager) snapshotLocked() map[string]any {
 	}
 	sort.Slice(sessions, func(i, j int) bool { return sessions[i].CreatedAt < sessions[j].CreatedAt })
 	executors := make([]*remoteExecutor, 0, len(m.executors))
-	for _, id := range []string{"codex", "claude-cli", "pi-agent", "openclaw", "hermes-agent", "opencode"} {
+	for _, id := range []string{"codex", "claude-cli", "pi-agent", "openclaw", "hermes-agent", "opencode", grokAgent} {
 		if e := m.executors[id]; e != nil {
 			executor := publicRemoteExecutor(*e)
+			if e.Supported && e.Authorized && e.Capabilities["resume"] && remoteModelSwitchSupported(id) {
+				executor.Capabilities = maps.Clone(e.Capabilities)
+				executor.Capabilities["modelChange"] = true
+			}
 			executors = append(executors, &executor)
 		}
 	}

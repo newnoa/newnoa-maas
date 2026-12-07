@@ -1117,6 +1117,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		GPTImageExt        bool          `json:"gptImageExt"`
 		ImageResultHosting *bool         `json:"imageResultHosting"`
 		Peer               peernet.Route `json:"peer"`
+		PublicPeerGrant    string        `json:"publicPeerGrant"`
 		PhonePeerTransport bool          `json:"phonePeerTransport"`
 		NodeID             *string       `json:"nodeId"`
 		Epoch              int64         `json:"epoch"`
@@ -1127,6 +1128,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} `json:"history"`
 	}
 	authorization := map[string]any{"secret": secret, "model": model, "gatewayId": g.id}
+	if publicBodyDigest != "" {
+		authorization["publicProxy"] = true
+	}
 	if gemini.IsInference() {
 		authorization["ingressProtocol"] = peernet.GeminiModelsPath
 	}
@@ -1268,6 +1272,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	execution := sha256.Sum256(append([]byte(prefix), encoded...))
 	params := map[string]any{"secret": secret, "model": model, "bodyDigest": hex.EncodeToString(digest[:]), "executionDigest": hex.EncodeToString(execution[:]), "gatewayId": g.id, "inferencePath": actualInferencePath}
+	if publicBodyDigest != "" {
+		params["publicProxy"] = true
+	}
 	reservationBody, reservationPath := raw, r.URL.Path
 	if gemini.IsInference() {
 		params["ingressProtocol"] = peernet.GeminiModelsPath
@@ -1321,14 +1328,25 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if route.Tunnel != nil {
 			route.Tunnel.ConsumerSession, _ = ctx.Value(proxySessionContext{}).(string)
+			if publicBodyDigest != "" {
+				if authorized.PublicPeerGrant == "" {
+					fail(w, 503, "Public peer authorization unavailable")
+					return
+				}
+				route.Tunnel.ConsumerGrant = authorized.PublicPeerGrant
+			}
 		}
 		route.DirectDial = safeDialer{allow: g.allow, timeout: 3 * time.Second}.DialContext
 		peerCtx, detach, closePeer := peerLifecycle(ctx)
 		defer closePeer()
 		detachPeer = detach
 		if authorized.PhonePeerTransport && route.Private {
-			route.DirectDial = phoneLANDialer(g.allow)
-			peerConnection, err = peernet.ConnectWithTailscale(peerCtx, route, model, secret, recordPeer, func(ctx context.Context) (peernet.OverlayEnrollment, error) {
+			connect := peernet.ConnectTailscaleOrFRP
+			if publicBodyDigest == "" {
+				route.DirectDial = phoneLANDialer(g.allow)
+				connect = peernet.ConnectWithTailscale
+			}
+			peerConnection, err = connect(peerCtx, route, model, secret, recordPeer, func(ctx context.Context) (peernet.OverlayEnrollment, error) {
 				var enrollment peernet.OverlayEnrollment
 				err := g.control(ctx, "/tailscale/enrollment", authorization, &enrollment)
 				return enrollment, err

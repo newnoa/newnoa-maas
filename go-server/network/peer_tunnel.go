@@ -192,6 +192,11 @@ func ConnectWithTailscale(ctx context.Context, route Route, deploymentID, consum
 	return selectPeerRoute(ctx, route, deploymentID, consumerKey, record, "auto", enrollment)
 }
 
+// ConnectTailscaleOrFRP skips gateway LAN probing for the public inference entry.
+func ConnectTailscaleOrFRP(ctx context.Context, route Route, deploymentID, consumerKey string, record func(*Fallback) error, enrollment func(context.Context) (OverlayEnrollment, error)) (*Connection, error) {
+	return selectPeerRoute(ctx, route, deploymentID, consumerKey, record, "overlay", enrollment)
+}
+
 func selectPeerRoute(ctx context.Context, route peerRoute, deploymentID, consumerKey string, record func(*peerFallback) error, policy string, enroll func(context.Context) (OverlayEnrollment, error)) (connection *peerConnection, resultErr error) {
 	transport, err := peerTransport(route)
 	if err != nil {

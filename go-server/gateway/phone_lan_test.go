@@ -13,6 +13,80 @@ import (
 	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 )
 
+func TestPublicPhoneInferenceAttemptsOverlayWithoutProbingGatewayLAN(t *testing.T) {
+	const token = "fixture-public-control-token-at-least32chars"
+	const model = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee"
+	const node = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	const key = "sk_fixture_consumer"
+	t.Setenv("NEWNOA_ENV", "dev")
+	t.Setenv("NEWNOA_FRP_OWNER_ID", "owner-fixture")
+	lanCalls := make(chan struct{}, 1)
+	lan := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lanCalls <- struct{}{}
+		http.Error(w, "public request reached gateway LAN", http.StatusTeapot)
+	}))
+	defer lan.Close()
+	lanPin := sha256.Sum256(lan.Certificate().Raw)
+	var paths []string
+	control := meterFixtureServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/v1/internal/authorize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "phone-model", "deploymentId": model, "modelType": "llm",
+				"nodeId": node, "ownerId": "owner-fixture", "epoch": 2, "revision": 4, "phonePeerTransport": true, "publicPeerGrant": "peer-fixture",
+				"peer": map[string]any{"available": true, "private": true, "url": lan.URL,
+					"certificateSha256": hex.EncodeToString(lanPin[:]), "nodeId": node, "epoch": 2,
+					"tailscaleEndpoint": "100.64.0.2:18443", "tunnel": map[string]string{"serverAddr": "fixture"}},
+			})
+		case "/api/v1/internal/tailscale/enrollment":
+			if body["publicProxy"] != true || body["secret"] != key || body["gatewayId"] != "gateway-fixture" || body["model"] != model {
+				t.Errorf("overlay enrollment lost the public authorization binding: %v", body)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/api/v1/internal/peer-fallbacks":
+			evidence := body["evidence"].(map[string]any)
+			events := evidence["events"].([]any)
+			if len(events) != 2 || events[0].(map[string]any)["code"] != "policy_skipped" || events[1].(map[string]any)["code"] != "unavailable" {
+				t.Errorf("expected LAN skipped and Tailscale attempted before FRP: %v", events)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			t.Errorf("unexpected control operation %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer control.Close()
+	g := newGateway(control.URL, token, "gateway-fixture", []string{"127.0.0.1"})
+	body := `{"model":"` + model + `","messages":[{"role":"user","content":"hello"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:43210"
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "phone-model-public-fixture")
+	digest := sha256.Sum256([]byte(body))
+	proof, err := peernet.SignPublicCaller(token, g.id, req, hex.EncodeToString(digest[:]), "203.0.113.9", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(peernet.PublicCallerProofHeader, proof)
+	req.Header.Set(peernet.PublicCallerIPHeader, "203.0.113.9")
+	response := httptest.NewRecorder()
+	g.ServeHTTP(response, req)
+	if len(lanCalls) != 0 {
+		t.Fatal("public inference probed the gateway's LAN")
+	}
+	if len(paths) != 3 || !strings.HasSuffix(paths[0], "/authorize") || !strings.HasSuffix(paths[1], "/tailscale/enrollment") || !strings.HasSuffix(paths[2], "/peer-fallbacks") {
+		t.Fatalf("unexpected public phone dispatch sequence: %v, status %d", paths, response.Code)
+	}
+}
+
 func TestPhoneLANDiscoveryReturnsOnlyAuthorizedPeerDescriptor(t *testing.T) {
 	const model = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee"
 	const internal = "test-phone-lan-gateway-internal-token"

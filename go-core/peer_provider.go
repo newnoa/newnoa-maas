@@ -24,17 +24,14 @@ import (
 )
 
 // A fresh key per process prevents a stale registered endpoint being reused by another process.
-func (n *connector) startPeer(address, advertised string) (func(), string, error) {
-	if address == "" {
-		address = "0.0.0.0:0"
-	}
+func peerCertificate() (tls.Certificate, string, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, "", err
+		return tls.Certificate{}, "", err
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
-		return nil, "", err
+		return tls.Certificate{}, "", err
 	}
 	now := time.Now()
 	template := &x509.Certificate{
@@ -47,10 +44,21 @@ func (n *connector) startPeer(address, advertised string) (func(), string, error
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
-		return nil, "", err
+		return tls.Certificate{}, "", err
 	}
 	digest := sha256.Sum256(der)
 	pin := hex.EncodeToString(digest[:])
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pin, nil
+}
+
+func (n *connector) startPeer(address, advertised string) (func(), string, error) {
+	if address == "" {
+		address = "0.0.0.0:0"
+	}
+	certificate, pin, err := peerCertificate()
+	if err != nil {
+		return nil, "", err
+	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return nil, "", err
@@ -72,7 +80,7 @@ func (n *connector) startPeer(address, advertised string) (func(), string, error
 		return nil, "", err
 	}
 	n.peerURL, n.peerPin, n.peerAddress, n.tunnelSecret = advertised, pin, listener.Addr().String(), randomToken()
-	n.peerCertificateDER = base64.StdEncoding.EncodeToString(der)
+	n.peerCertificateDER = base64.StdEncoding.EncodeToString(certificate.Certificate[0])
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" && r.URL.Path == "/peer/ready" && r.URL.RawQuery == "" {
 			n.mu.Lock()
@@ -90,7 +98,7 @@ func (n *connector) startPeer(address, advertised string) (func(), string, error
 		n.ServeHTTP(w, r)
 	})
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Minute, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
-	secured := tls.NewListener(listener, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
+	secured := tls.NewListener(listener, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}})
 	go func() {
 		if err := server.Serve(secured); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			n.recordFailure(err)

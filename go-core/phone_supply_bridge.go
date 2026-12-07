@@ -23,7 +23,7 @@ var phoneSupply struct {
 
 func phoneSupplyAPIHost(host string) bool {
 	switch host {
-	case "api.newnoa.com", "api.newnoa.ai":
+	case "dev-api.newnoa.com", "dev-api.newnoa.ai", "api.newnoa.com", "api.newnoa.ai":
 		return true
 	default:
 		return false
@@ -62,6 +62,20 @@ func newnoa_supply_call(method, payload *C.char) *C.char {
 			return nil, errors.New("unsupported supply operation")
 		}
 	})
+}
+
+//export newnoa_remote_peer_wake
+func newnoa_remote_peer_wake(origin, payload *C.char) *C.char {
+	control, err := url.Parse(C.GoString(origin))
+	if err != nil || control.Scheme != "https" || control.User != nil || control.Path != "" ||
+		control.RawQuery != "" || control.ForceQuery || control.Fragment != "" || !phoneSupplyAPIHost(control.Host) {
+		return C.CString(`{"ok":false}`)
+	}
+	client := &core{control: control.String()}
+	if _, err := client.remoteRPC("remote.peer.wake", json.RawMessage(C.GoString(payload))); err != nil {
+		return C.CString(`{"ok":false}`)
+	}
+	return C.CString(`{"ok":true}`)
 }
 
 //export newnoa_supply_close

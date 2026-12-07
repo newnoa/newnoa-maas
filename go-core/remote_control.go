@@ -193,6 +193,7 @@ type remoteManager struct {
 	ctx                                           context.Context
 	cancel                                        context.CancelFunc
 	relayCancel                                   context.CancelFunc
+	peerWake                                      chan struct{}
 	start                                         remoteProviderFactory
 	modelChange                                   func(context.Context, *remoteSession, remotePayload) error
 	configurationGate                             *sync.Mutex

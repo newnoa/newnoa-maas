@@ -33,6 +33,18 @@ func (c *core) remoteRelay(ctx context.Context, m *remoteManager) {
 func (c *core) runRemoteRelay(ctx context.Context, m *remoteManager, session string) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	wake := make(chan struct{}, 1)
+	m.mu.Lock()
+	m.peerWake = wake
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if m.peerWake == wake {
+			m.peerWake = nil
+		}
+		m.mu.Unlock()
+	}()
+	go c.runRemotePeerListener(ctx, m, session, wake)
 	// A blocked command or publish must never extend the authority deadline.
 	start := time.Now()
 	var verified atomic.Int64
@@ -176,6 +188,9 @@ func (c *core) remoteRelayConnection(parent context.Context, m *remoteManager, s
 		}
 	default:
 	}
+	m.mu.Lock()
+	peerWake := m.peerWake
+	m.mu.Unlock()
 	c.refreshRemoteSiteState(ctx, m, session)
 	previous := ^uint64(0)
 	for {
@@ -191,6 +206,10 @@ func (c *core) remoteRelayConnection(parent context.Context, m *remoteManager, s
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
+			case <-peerWake:
+				if err := c.fetchRemoteCommands(ctx, m, session); err != nil {
+					return err
+				}
 			case <-queue:
 				if err := c.fetchRemoteCommands(ctx, m, session); err != nil {
 					return err

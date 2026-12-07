@@ -279,3 +279,50 @@ func connectTailscale(ctx context.Context, route Route, enrollment OverlayEnroll
 	}
 	return &peerConnection{client: client, url: overlayRoute.URL, path: path, close: cleanup}, nil
 }
+
+// WakeOverlay notifies an authorized host to fetch its pending remote operation from the API.
+func WakeOverlay(ctx context.Context, enrollment OverlayEnrollment, endpoint, pin, operation, proof string) error {
+	select {
+	case overlayDialSlots <- struct{}{}:
+		defer func() { <-overlayDialSlots }()
+	default:
+		return errors.New("Tailscale connection capacity reached")
+	}
+	node, err := startTailscaleNode(ctx, enrollment, "newnoa-agent-caller")
+	if err != nil {
+		return err
+	}
+	defer node.close()
+	route, err := configuredOverlayRoute(peerRoute{Pin: pin}, endpoint, node.server.Dial)
+	if err != nil {
+		return err
+	}
+	return WakeRemotePeer(ctx, route, operation, proof)
+}
+
+// WakeRemotePeer sends only the operation identity and the API-issued wake proof.
+func WakeRemotePeer(ctx context.Context, route Route, operation, proof string) error {
+	if !nodePattern.MatchString(operation) || len(proof) > 76 {
+		return errors.New("invalid remote wake")
+	}
+	transport, err := peerTransport(route)
+	if err != nil {
+		return err
+	}
+	defer transport.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(route.URL, "/")+"/peer/agent/wake", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-NewNoa-Operation", operation)
+	req.Header.Set("X-NewNoa-Wake", proof)
+	res, err := transport.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		return errors.New("remote host did not acknowledge wake")
+	}
+	return nil
+}

@@ -182,6 +182,8 @@ func (c *core) remoteRPCOrigin(method string, raw json.RawMessage, origin string
 		Enabled     bool            `json:"enabled"`
 		Command     json.RawMessage `json:"command"`
 		OperationID string          `json:"operationId"`
+		HostID      string          `json:"hostId"`
+		HostEpoch   string          `json:"hostEpoch"`
 	}
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
@@ -192,6 +194,15 @@ func (c *core) remoteRPCOrigin(method string, raw json.RawMessage, origin string
 	if method == "remote.shutdown" {
 		err := c.stopRemote()
 		return map[string]bool{"stopped": err == nil}, err
+	}
+	if method == "remote.peer.wake" {
+		if !nodePattern.MatchString(p.HostID) || !nodePattern.MatchString(p.HostEpoch) ||
+			!nodePattern.MatchString(p.OperationID) || p.Session == "" || c.historySessionRevoked(p.Session) {
+			return nil, errors.New("Invalid remote wake scope")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		return map[string]string{"path": c.wakeRemotePeer(ctx, p.Session, p.HostID, p.OperationID, p.HostEpoch)}, nil
 	}
 	owner, err := c.remoteAccount(p.Session)
 	if err != nil {

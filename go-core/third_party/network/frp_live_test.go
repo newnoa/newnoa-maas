@@ -116,7 +116,7 @@ func TestEncryptedSTCPConnectsPinnedProviderAndCleansItsVisitor(t *testing.T) {
 	digest := sha256.Sum256(provider.Certificate().Raw)
 	route := Route{Available: true, Private: true, NodeID: node, Epoch: 2, URL: "https://127.0.0.1:1", Pin: hex.EncodeToString(digest[:]), Tunnel: &Tunnel{ServerAddr: "127.0.0.1", ServerPort: port, ServerName: "peer-test.local", TrustedCA: string(ca), ProxyName: "node_fixture_peer", RelayName: "node_fixture_relay", Secret: secret}}
 	states := []string{}
-	connection, err := Connect(context.Background(), route, deployment, "custom_consumer_key_123", func(event *Fallback) error { states = append(states, event.Status); return nil }, nil)
+	connection, err := Connect(context.Background(), route, deployment, "custom_consumer_key_123", func(event *Fallback) error { states = append(states, event.Status); return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,4 +142,13 @@ func TestEncryptedSTCPConnectsPinnedProviderAndCleansItsVisitor(t *testing.T) {
 	if len(peerTunnelSlots) != 0 {
 		t.Fatal("visitor capacity leaked after close")
 	}
+}
+
+func loopbackPort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
 }

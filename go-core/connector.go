@@ -530,35 +530,28 @@ func (n *connector) attempt(lease nodeLease) error {
 	}
 	n.setState("online", lease.Epoch)
 	var registeredPeer peerNetworkState
-	var provider *overlayProvider
-	setProvider := func(value *overlayProvider) {
+	type overlayResult struct {
+		provider *overlayProvider
+	}
+	overlayResults := make(chan overlayResult)
+	overlayCtx, cancelOverlay := context.WithCancel(n.ctx)
+	defer func() {
+		cancelOverlay()
 		n.mu.Lock()
-		n.overlay = value
+		provider := n.overlay
+		n.overlay = nil
 		n.mu.Unlock()
-		provider = value
-	}
-	stopProvider := func() {
-		active := provider
-		setProvider(nil)
-		active.Stop()
-	}
-	defer stopProvider()
+		if provider != nil {
+			provider.Close()
+		}
+	}()
 	updatePeer := func() error {
 		current := n.currentPeerNetwork()
 		if current == registeredPeer {
 			return nil
 		}
-		if !current.cellular && (registeredPeer.url == "" || registeredPeer.cellular) {
-			_, port, _ := net.SplitHostPort(n.peerAddress)
-			number, _ := strconv.Atoi(port)
-			next, _ := startOverlayProvider(n.ctx, n.nodeID, lease.Epoch, n.tunnelSecret, number)
-			setProvider(next)
-		}
-		if err := n.publishPeer(lease.Epoch, current, !current.cellular && provider != nil); err != nil {
+		if err := n.publishPeer(lease.Epoch, current, false); err != nil {
 			return err
-		}
-		if current.cellular && provider != nil {
-			stopProvider()
 		}
 		registeredPeer = current
 		return nil
@@ -568,6 +561,38 @@ func (n *connector) attempt(lease nodeLease) error {
 		if err = updatePeer(); err != nil {
 			return err
 		}
+		go func() {
+			endpoint := "/connector/" + n.nodeID + "/tailscale"
+			epoch := map[string]any{"epoch": lease.Epoch}
+			var enrollment struct {
+				overlayEnrollment
+				Hostname string `json:"hostname"`
+			}
+			if err := n.call(overlayCtx, endpoint+"/enrollment", epoch, &enrollment); err != nil {
+				return
+			}
+			_, port, _ := net.SplitHostPort(n.peerAddress)
+			number, _ := strconv.Atoi(port)
+			provider, err := startOverlayProvider(overlayCtx, enrollment.overlayEnrollment, enrollment.Hostname, number)
+			if err != nil {
+				return
+			}
+			keep := false
+			defer func() {
+				if !keep {
+					provider.Close()
+				}
+			}()
+			epoch["endpoint"] = provider.Endpoint()
+			if err := n.call(overlayCtx, endpoint+"/ready", epoch, nil); err != nil {
+				return
+			}
+			select {
+			case overlayResults <- overlayResult{provider: provider}:
+				keep = true
+			case <-overlayCtx.Done():
+			}
+		}()
 		if n.peerLANFile != "" {
 			networkTicker := time.NewTicker(time.Second)
 			defer networkTicker.Stop()
@@ -591,6 +616,10 @@ func (n *connector) attempt(lease nodeLease) error {
 		case <-process.done:
 			n.setStage("process")
 			return process.err()
+		case overlay := <-overlayResults:
+			n.mu.Lock()
+			n.overlay = overlay.provider
+			n.mu.Unlock()
 		case <-networkChanges:
 			if err = updatePeer(); err != nil {
 				return err

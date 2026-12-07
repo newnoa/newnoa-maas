@@ -1,10 +1,8 @@
 package network
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestFallbackEvidenceRedactsSplitLogsAndBoundsOutput(t *testing.T) {
@@ -17,29 +15,5 @@ func TestFallbackEvidenceRedactsSplitLogsAndBoundsOutput(t *testing.T) {
 	}
 	if !strings.Contains(got, "[redacted]") {
 		t.Fatal("redaction marker missing")
-	}
-}
-
-func TestEasyTierFailureEvidenceDistinguishesSetupAndPeerState(t *testing.T) {
-	m := newPeerOverlayManager()
-	defer m.reset()
-	_, err := m.prepare(peerRoute{}, "deployment", "key")
-	if err == nil || !strings.Contains(err.Error(), "advertise") {
-		t.Fatal("missing provider capability reason")
-	}
-	t.Setenv("NEWNOA_EASYTIER", "off")
-	_, err = m.prepare(peerRoute{Overlay: true, Tunnel: &peerTunnel{}}, "deployment", "key")
-	if err == nil || !strings.Contains(err.Error(), "disabled") {
-		t.Fatal("missing local disable reason")
-	}
-	summary := overlayPeerSummary([]byte(`[{"route":{"hostname":"newnoa-provider","cost":2,"peer_id":2,"next_hop_peer_id":1},"peer":{"conns":[{"tunnel":{"tunnel_type":"ws"}}]}}]`))
-	var result map[string]any
-	if json.Unmarshal([]byte(summary), &result) != nil || result["udpDirect"] != false || result["providerPresent"] != true || result["nextHopMatches"] != false {
-		t.Fatal(summary)
-	}
-	s := &overlaySession{state: "preparing"}
-	s.observe("status_probe_failed", "context deadline exceeded")
-	if got := s.diagnostic(); len(got) != 1 || got[0].Code != "status_probe_failed" || got[0].At.After(time.Now()) {
-		t.Fatal(got)
 	}
 }

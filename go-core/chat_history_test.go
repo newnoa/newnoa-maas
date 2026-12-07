@@ -432,7 +432,7 @@ func TestHistoryCapturesNativeAudioMetadataWithoutContent(t *testing.T) {
 	}
 }
 
-func TestEasyTierCloudHistoryUploadDoesNotBlockModelResponse(t *testing.T) {
+func TestTailscaleCloudHistoryUploadDoesNotBlockModelResponse(t *testing.T) {
 	h, err := openChatHistory(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -453,7 +453,7 @@ func TestEasyTierCloudHistoryUploadDoesNotBlockModelResponse(t *testing.T) {
 	defer api.Close()
 	h.control = api.URL
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Newnoa-Path", "easytier-direct")
+		w.Header().Set("X-Newnoa-Path", "tailscale-direct")
 		w.Header().Set("X-Newnoa-Request", "00000000-0000-0000-0000-000000000010")
 		io.WriteString(w, `{"choices":[{"message":{"content":"OK"}}]}`)
 	})

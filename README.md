@@ -193,7 +193,7 @@ NewNoa 可以帮助你保存调用记录、统计用量，并支持以下数据�
 
 ### 根据网络环境选择连接路径
 
-NewNoa 结合 FRP 中继与基于 EasyTier 的 STUN / NAT 穿透能力，通过 Go Server 节点的延迟检测选择合适的连接路径。
+NewNoa 的组网迁移方案优先使用局域网，其次使用由 Headscale 协调的 Tailscale 用户态连接，最后使用加密 FRP STCP 中继。
 
 能够直连时使用直连，无法直连时通过中继访问。实际连接效果取决于双方网络环境；中继带宽和并发额度按服务方案执行。
 
@@ -306,6 +306,7 @@ NewNoa 的开发受益于开源社区的积累。感谢以下项目的作者、�
 | [LiteLLM](https://github.com/BerriAI/litellm) | 为多模型服务接入、协议适配与用量处理提供研究和设计参考。 |
 | [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) | 为多模型路由、按顺序尝试备用模型与自动切换策略提供设计参考。 |
 | [gofrp / FRP](https://github.com/fatedier/frp) | 为内网穿透与中继连接提供基础能力。 |
-| [EasyTier](https://github.com/EasyTier/EasyTier) | 为 NAT 穿透、点对点连接与虚拟网络提供基础能力。 |
+| [Tailscale](https://github.com/tailscale/tailscale) | 提供应用内用户态组网与点对点传输。 |
+| [Headscale](https://github.com/juanfont/headscale) | 提供自托管的 Tailscale 节点协调服务。 |
 
 感谢每一位推动开源发展的贡献者。各项目的名称与代码权利归原权利人所有，实际使用或再分发的第三方组件遵循各自许可证。

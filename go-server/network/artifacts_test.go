@@ -25,28 +25,6 @@ func TestArtifactDigestRereadsSameSizeFile(t *testing.T) {
 	}
 }
 
-func TestVerifiedEmbeddedArtifactRequiresMatchingDigest(t *testing.T) {
-	directory := t.TempDir()
-	name := "easytier-core"
-	artifact := filepath.Join(directory, name)
-	contents := []byte("embedded fixture")
-	trusted := hash(contents)
-	if _, err := verifiedEmbeddedArtifact(directory, name, trusted); err == nil {
-		t.Fatal("missing artifact accepted")
-	}
-	if err := os.WriteFile(artifact, contents, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := verifiedEmbeddedArtifact(directory, name, trusted); got != artifact || err != nil {
-		t.Fatalf("trusted artifact path = %q, error = %v", got, err)
-	}
-	for _, digest := range []string{"", hash([]byte("different fixture"))} {
-		if _, err := verifiedEmbeddedArtifact(directory, name, digest); err == nil {
-			t.Fatal("artifact accepted without a matching digest")
-		}
-	}
-}
-
 func BenchmarkArtifactDigest24MiB(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "native")
 	f, err := os.Create(path)

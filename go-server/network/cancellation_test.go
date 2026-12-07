@@ -26,7 +26,7 @@ func TestCancelledPeerCapacityDoesNotStartAVisitorOrLeakASlot(t *testing.T) {
 	route := Route{URL: provider.URL, Pin: hex.EncodeToString(digest[:]), NodeID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", Epoch: 1, Tunnel: &Tunnel{Secret: strings.Repeat("a", 64)}}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if connection, err := Connect(ctx, route, "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee", "custom_consumer_key_123", func(*Fallback) error { return nil }, nil); err == nil || connection != nil {
+	if connection, err := Connect(ctx, route, "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee", "custom_consumer_key_123", func(*Fallback) error { return nil }); err == nil || connection != nil {
 		t.Fatal("cancelled capacity wait succeeded")
 	}
 	if len(peerTunnelSlots) != cap(peerTunnelSlots) {

@@ -9,6 +9,7 @@ import path from 'node:path';
 import {nativeTarget} from './native-artifact.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const overlayTags=(await readFile(path.join(root,'third_party/network/tailscale-build-tags.txt'),'utf8')).trim();
 const output=path.join(root,'.local','cross-build-result.json');
 await mkdir(path.dirname(output),{recursive:true});
 const result={passed:false,status:'running',scope:'cross compilation and executable header inspection only; no target execution, Electron bundle, signing or installer',
@@ -23,7 +24,7 @@ try{
   for(const component of ['core','frpc']){
    const binary=path.join(temporary,component+(platform==='win32'?'.exe':''));
    const cwd=component==='core'?root:path.resolve(root,'third_party/frp');
-   const args=component==='core'?['build','-trimpath','-o',binary,'.']:['build','-tags','noweb','-trimpath','-o',binary,'./cmd/frpc'];
+   const args=component==='core'?['build','-tags',overlayTags,'-trimpath','-o',binary,'.']:['build','-tags','noweb','-trimpath','-o',binary,'./cmd/frpc'];
    execFileSync(buildTool('go'),args,{cwd,env,stdio:'inherit'});
    const body=await readFile(binary),target=nativeTarget(body);
    if(target.platform!==platform||target.arch!==arch)throw new Error('Cross-built executable has an unexpected target');

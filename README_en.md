@@ -191,7 +191,7 @@ Paid cloud storage and synchronization options are also available. Retention per
 
 ### Choose a connection path for your network
 
-NewNoa combines FRP relaying with EasyTier-based STUN / NAT traversal, using Go Server latency checks to select a suitable connection path.
+The NewNoa transport migration prioritizes the local network, then userspace Tailscale coordinated by Headscale, followed by an encrypted FRP STCP relay.
 
 Direct connections are used when possible, with relaying available when a direct connection cannot be established. Results depend on both sides' network conditions. Relay bandwidth and concurrency allowances follow the selected service plan.
 
@@ -304,6 +304,7 @@ NewNoa benefits from the work of the open-source community. We thank the authors
 | [LiteLLM](https://github.com/BerriAI/litellm) | Research and design references for model service integration, protocol adaptation, and usage handling. |
 | [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) | Design inspiration for model routing, ordered backups, and automatic failover. |
 | [gofrp / FRP](https://github.com/fatedier/frp) | Foundational capabilities for network traversal and relayed connections. |
-| [EasyTier](https://github.com/EasyTier/EasyTier) | Foundational capabilities for NAT traversal, peer-to-peer connectivity, and virtual networking. |
+| [Tailscale](https://github.com/tailscale/tailscale) | Provides application-scoped userspace networking and peer-to-peer transport. |
+| [Headscale](https://github.com/juanfont/headscale) | Provides self-hosted coordination for Tailscale nodes. |
 
 Thank you to everyone who contributes to open source. Project names and code rights belong to their respective owners. Third-party components used or redistributed by NewNoa remain subject to their own licenses.

@@ -129,7 +129,6 @@ func testGatewayPeerBoundary(t *testing.T, mode string) {
 		allow = nil
 	}
 	gateway := newGateway(control.URL, "internal-fixture", "gateway-fixture", allow)
-	defer gateway.peers.Reset()
 	request := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"fixture"}],"stream":false,"max_tokens":16}`))
 	request.Header.Set("X-Api-Key", "nn_"+strings.Repeat("k", 40))
 	request.Header.Set("Authorization", "Bearer ses_client_login")

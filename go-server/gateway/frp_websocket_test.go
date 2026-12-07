@@ -78,7 +78,6 @@ func TestFRPWebsocketUpgradeOnlyUsesFixedInternalTarget(t *testing.T) {
 
 func TestFRPWebsocketRequiresConfiguredReachableInternalService(t *testing.T) {
 	g := newGateway("http://127.0.0.1:1", "internal", "fixture", nil)
-	defer g.peers.Reset()
 	request := httptest.NewRequest("GET", "/~!frp", nil)
 	request.Header.Set("Connection", "Upgrade")
 	request.Header.Set("Upgrade", "websocket")

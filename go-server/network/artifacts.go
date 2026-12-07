@@ -7,28 +7,9 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
-
-var platformOverlayArtifact = func(dir, name string) (path string, handled bool, err error) {
-	return "", false, nil
-}
-
-var configureOverlayProcess = func(*exec.Cmd) {}
-
-func verifiedEmbeddedArtifact(dir, filename, expected string) (string, error) {
-	if len(expected) != sha256.Size*2 {
-		return "", errors.New("EasyTier build digest missing")
-	}
-	path := filepath.Join(dir, filename)
-	digest, err := artifactDigest(path)
-	if err != nil || digest != expected {
-		return "", errors.New("EasyTier integrity check failed")
-	}
-	return path, nil
-}
 
 func verifiedFRPC() (string, error) {
 	executable, err := os.Executable()

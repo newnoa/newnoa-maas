@@ -38,7 +38,6 @@ func TestPhoneLANDiscoveryReturnsOnlyAuthorizedPeerDescriptor(t *testing.T) {
 	}))
 	defer control.Close()
 	gateway := newGateway(control.URL, internal, "gateway-fixture", nil)
-	t.Cleanup(gateway.peers.Reset)
 	for _, specimen := range []struct {
 		authorized bool
 		public     bool
@@ -126,7 +125,6 @@ func TestPhoneLANPreparationBindsNormalizedBodyAndSkipsGatewayForwarding(t *test
 	}))
 	defer control.Close()
 	gateway := newGateway(control.URL, "internal-fixture", "gateway-fixture", nil)
-	t.Cleanup(gateway.peers.Reset)
 	for _, revision := range []int64{3, 4} {
 		raw, err := json.Marshal(phoneLanPreparation{
 			Model: model, NodeID: node, Epoch: 2, Pin: pin, Revision: revision, Path: path,

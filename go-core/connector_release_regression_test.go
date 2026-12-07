@@ -33,7 +33,6 @@ func TestConnectorPhoneStopsLeaseWhenPeerRegistrationFails(t *testing.T) {
 
 func testConnectorPhoneNetworkLease(t *testing.T, rejectRegistration int) {
 	t.Helper()
-	t.Setenv("NEWNOA_EASYTIER", "off")
 	t.Setenv("NEWNOA_STUN_SERVER", "")
 	lanFile := filepath.Join(t.TempDir(), "phone-network")
 	setNetwork := func(network string) {
@@ -119,6 +118,9 @@ func testConnectorPhoneNetworkLease(t *testing.T, rejectRegistration int) {
 			case registrations <- request:
 			case <-ctx.Done():
 			}
+		case "/api/v1/connector/" + node + "/tailscale/enrollment":
+			http.Error(w, "Tailscale is not enabled in this fixture", http.StatusServiceUnavailable)
+			return
 		default:
 			t.Errorf("unexpected control request %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)

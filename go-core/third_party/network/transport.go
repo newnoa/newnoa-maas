@@ -14,19 +14,20 @@ import (
 )
 
 type peerRoute struct {
-	DirectDial func(context.Context, string, string) (net.Conn, error) `json:"-"`
-	Overlay    bool                                                    `json:"overlay"`
-	Private    bool                                                    `json:"private"`
-	Tunnel     *peerTunnel                                             `json:"tunnel,omitempty"`
-	Available  bool                                                    `json:"available"`
-	URL        string                                                  `json:"url"`
-	Pin        string                                                  `json:"certificateSha256"`
-	Epoch      int64                                                   `json:"epoch"`
-	NodeID     string                                                  `json:"nodeId"`
-	Model      string                                                  `json:"model"`
-	RequestID  string                                                  `json:"requestId"`
-	Permit     string                                                  `json:"permit"`
-	GatewayID  string                                                  `json:"gatewayId"`
+	TailscaleEndpoint string                                                  `json:"tailscaleEndpoint,omitempty"`
+	Cellular          bool                                                    `json:"cellular,omitempty"`
+	DirectDial        func(context.Context, string, string) (net.Conn, error) `json:"-"`
+	Private           bool                                                    `json:"private"`
+	Tunnel            *peerTunnel                                             `json:"tunnel,omitempty"`
+	Available         bool                                                    `json:"available"`
+	URL               string                                                  `json:"url"`
+	Pin               string                                                  `json:"certificateSha256"`
+	Epoch             int64                                                   `json:"epoch"`
+	NodeID            string                                                  `json:"nodeId"`
+	Model             string                                                  `json:"model"`
+	RequestID         string                                                  `json:"requestId"`
+	Permit            string                                                  `json:"permit"`
+	GatewayID         string                                                  `json:"gatewayId"`
 }
 
 func peerTransport(route peerRoute) (*http.Transport, error) {

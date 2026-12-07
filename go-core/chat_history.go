@@ -553,13 +553,14 @@ func (h *chatHistory) capture(next http.Handler, account, keyID string) http.Han
 						h.db.Exec("UPDATE exchanges SET pending=0,deleted_at=CASE WHEN ? THEN COALESCE(deleted_at,CURRENT_TIMESTAMP) ELSE deleted_at END WHERE account=? AND id=?", receipt.Deleted, account, value["id"])
 					}
 				}
-				if writer.Header().Get("X-Newnoa-Path") == "easytier-direct" {
+				switch writer.Header().Get("X-Newnoa-Path") {
+				case "tailscale-direct", "tailscale-relay", "easytier-direct":
 					go func() {
 						ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 						defer cancel()
 						syncHistory(ctx)
 					}()
-				} else {
+				default:
 					syncHistory(r.Context())
 				}
 			}

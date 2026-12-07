@@ -89,7 +89,6 @@ func TestGatewayCapturesTypedHistoryAfterRealForwarding(t *testing.T) {
 			req.Header.Set("X-Newnoa-Path", "frp")
 			res := httptest.NewRecorder()
 			g := newGateway(api.URL, "internal", "fixture", []string{"127.0.0.1"})
-			defer g.peers.Reset()
 			g.ServeHTTP(res, req)
 			if res.Code != 200 || calls != 1 {
 				t.Fatalf("forwarding status=%d calls=%d body=%s", res.Code, calls, res.Body)
@@ -150,7 +149,6 @@ func TestGatewayDoesNotInventActualPathForUnknownOrLegacyOwner(t *testing.T) {
 			}))
 			defer api.Close()
 			g := newGateway(api.URL, "internal", "fixture", []string{"127.0.0.1"})
-			defer g.peers.Reset()
 			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"deployment","messages":[{"role":"user","content":"hello"}],"max_tokens":16}`))
 			req.Header.Set("X-Api-Key", "nn_fixture")
 			req.Header.Set("Authorization", "Bearer ses_fixture")

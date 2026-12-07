@@ -24,6 +24,7 @@ import (
 type peerTunnel struct {
 	TransportProtocol string `json:"transportProtocol"`
 	ConsumerSession   string `json:"-"`
+	ConsumerGrant     string `json:"-"`
 	ServerAddr        string `json:"serverAddr"`
 	ServerPort        int    `json:"serverPort"`
 	ServerName        string `json:"serverName"`
@@ -54,9 +55,14 @@ func peerVisitorConfig(route peerRoute, deploymentID, consumerKey string, port i
 	if err != nil || len(secret) != 32 || tunnel.Secret != strings.ToLower(tunnel.Secret) || tunnel.ServerAddr == "" || len(tunnel.ServerAddr) > 255 || tunnel.ServerPort < 1 || tunnel.ServerPort > 65535 || tunnel.ServerName == "" || len(tunnel.ServerName) > 255 || !strings.Contains(tunnel.TrustedCA, "-----BEGIN CERTIFICATE-----") || !peerProxyPattern.MatchString(tunnel.ProxyName) || !strings.HasSuffix(tunnel.ProxyName, "_peer") || tunnel.RelayName != strings.TrimSuffix(tunnel.ProxyName, "_peer")+"_relay" {
 		return nil, errors.New("invalid peer tunnel configuration")
 	}
+	metadata := map[string]any{"nodeId": route.NodeID, "epoch": strconv.FormatInt(route.Epoch, 10), "deploymentId": deploymentID, "consumerKey": consumerKey, "consumerSession": tunnel.ConsumerSession}
+	if tunnel.ConsumerGrant != "" {
+		delete(metadata, "consumerSession")
+		metadata["consumerGrant"] = tunnel.ConsumerGrant
+	}
 	config := map[string]any{
 		"serverAddr": tunnel.ServerAddr, "serverPort": tunnel.ServerPort, "loginFailExit": true,
-		"metadatas": map[string]any{"nodeId": route.NodeID, "epoch": strconv.FormatInt(route.Epoch, 10), "deploymentId": deploymentID, "consumerKey": consumerKey, "consumerSession": tunnel.ConsumerSession},
+		"metadatas": metadata,
 		"transport": map[string]any{"protocol": protocol, "tls": map[string]any{"enable": true, "trustedCaFile": ca, "serverName": tunnel.ServerName}},
 		"log":       map[string]any{"to": "console", "level": "error"},
 		"visitors": []any{
@@ -181,17 +187,18 @@ func connectPeerLAN(ctx context.Context, route peerRoute, transport *http.Transp
 	return &peerConnection{client: client, url: route.URL, path: "direct", close: transport.CloseIdleConnections}, nil
 }
 
-func connectPeer(ctx context.Context, route peerRoute, deploymentID, consumerKey string, record func(*peerFallback) error, overlays ...*peerOverlayManager) (connection *peerConnection, resultErr error) {
-	return connectPeerPolicy(ctx, route, deploymentID, consumerKey, record, "auto", overlays...)
+// ConnectWithTailscale defers enrollment until LAN selection has failed or is unavailable.
+func ConnectWithTailscale(ctx context.Context, route Route, deploymentID, consumerKey string, record func(*Fallback) error, enrollment func(context.Context) (OverlayEnrollment, error)) (*Connection, error) {
+	return selectPeerRoute(ctx, route, deploymentID, consumerKey, record, "auto", enrollment)
 }
 
-func connectPeerPolicy(ctx context.Context, route peerRoute, deploymentID, consumerKey string, record func(*peerFallback) error, policy string, overlays ...*peerOverlayManager) (connection *peerConnection, resultErr error) {
+func selectPeerRoute(ctx context.Context, route peerRoute, deploymentID, consumerKey string, record func(*peerFallback) error, policy string, enroll func(context.Context) (OverlayEnrollment, error)) (connection *peerConnection, resultErr error) {
 	transport, err := peerTransport(route)
 	if err != nil {
 		return nil, err
 	}
 	err = errors.New("LAN disabled by transport policy")
-	if policy == "auto" {
+	if policy == "auto" && !route.Cellular {
 		lan, lanErr := connectPeerLAN(ctx, route, transport)
 		if lanErr == nil {
 			return lan, nil
@@ -199,60 +206,30 @@ func connectPeerPolicy(ctx context.Context, route peerRoute, deploymentID, consu
 		err = lanErr
 	}
 	diagnostic := &peerFallback{ID: randomToken(), DeploymentID: deploymentID, NodeID: route.NodeID, Epoch: route.Epoch, StartedAt: time.Now().UTC(), Status: "attempting", Sequence: 1}
-	if policy == "auto" {
+	if policy == "auto" && !route.Cellular {
 		diagnostic.event("direct", "probe_failed", err.Error())
 	} else {
 		diagnostic.event("direct", "policy_skipped", err.Error())
 	}
-	var session *overlaySession
-	if policy != "frp" && len(overlays) > 0 && overlays[0] != nil {
-		var setupErr error
-		session, setupErr = overlays[0].prepare(route, deploymentID, consumerKey)
-		if setupErr != nil {
-			diagnostic.event("easytier", "setup_unavailable", setupErr.Error())
-		}
-		if session != nil {
-			origin, release := session.acquire()
-			if origin == "" {
-				wait, cancel := context.WithTimeout(ctx, 5*time.Second)
-				for origin == "" && wait.Err() == nil {
-					select {
-					case <-wait.Done():
-					case <-time.After(100 * time.Millisecond):
-						origin, release = session.acquire()
-					}
-				}
-				if origin == "" {
-					diagnostic.event("easytier", "direct_wait_expired", "No verified UDP direct session became ready within the 5-second selection budget: "+wait.Err().Error())
-				}
-				cancel()
-			}
-			if origin != "" {
-				overlayRoute := route
-				overlayRoute.URL = origin
-				overlayRoute.DirectDial = nil
-				tr, e := peerTransport(overlayRoute)
-				if e == nil {
-					cl := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-					probe, cancel := context.WithTimeout(ctx, 2*time.Second)
-					e = probePeer(probe, cl, overlayRoute)
-					cancel()
-					if e == nil {
-						return &peerConnection{client: cl, url: origin, path: "easytier-direct", close: func() { tr.CloseIdleConnections(); release() }}, nil
-					}
-					tr.CloseIdleConnections()
-				}
-				diagnostic.event("easytier", "probe_failed", e.Error())
-			}
-			release()
-			diagnostic.Events = append(diagnostic.Events, session.diagnostic()...)
-		}
-	} else if policy == "frp" {
-		diagnostic.event("easytier", "policy_skipped", "EasyTier disabled by transport policy")
+	if policy == "frp" {
+		diagnostic.event("tailscale", "policy_skipped", "Tailscale disabled by transport policy")
+	} else if enroll == nil || route.TailscaleEndpoint == "" {
+		diagnostic.event("tailscale", "unavailable", "No authorized Tailscale endpoint")
 	} else {
-		diagnostic.event("easytier", "manager_unavailable", "EasyTier manager is not configured")
+		overlayCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		enrollment, overlayErr := enroll(overlayCtx)
+		cancel()
+		if overlayErr == nil {
+			peer, connectErr := ConnectTailscale(ctx, route, enrollment, route.TailscaleEndpoint)
+			if connectErr == nil {
+				return peer, nil
+			}
+			overlayErr = connectErr
+		}
+		err = overlayErr
+		diagnostic.event("tailscale", "unavailable", "Tailscale enrollment or pinned readiness probe failed")
 	}
-	if policy == "easytier" || route.Tunnel == nil {
+	if route.Tunnel == nil {
 		return nil, err
 	}
 	// Retain the attempt before opening FRP, including failures before a request ID exists.
@@ -262,7 +239,7 @@ func connectPeerPolicy(ctx context.Context, route peerRoute, deploymentID, consu
 	if e := record(diagnostic); e != nil {
 		return nil, fmt.Errorf("cannot retain FRP fallback evidence: %w", e)
 	}
-	logs := &peerLogTail{secrets: []string{consumerKey, route.Tunnel.Secret, route.Tunnel.ConsumerSession}}
+	logs := &peerLogTail{secrets: []string{consumerKey, route.Tunnel.Secret, route.Tunnel.ConsumerSession, route.Tunnel.ConsumerGrant}}
 	defer func() {
 		diagnostic.Sequence = 2
 		diagnostic.Status = "failed"
@@ -271,13 +248,6 @@ func connectPeerPolicy(ctx context.Context, route peerRoute, deploymentID, consu
 			diagnostic.event("frp", "connected", "Pinned TLS readiness probe succeeded over STCP")
 		} else {
 			diagnostic.event("frp", "failed", resultErr.Error())
-		}
-		if session != nil {
-			for _, event := range session.diagnostic() {
-				if len(diagnostic.Events) < 16 {
-					diagnostic.Events = append(diagnostic.Events, event)
-				}
-			}
 		}
 		if tail := logs.snapshot(); tail != "" {
 			diagnostic.event("frp", "process_log", tail)

@@ -288,7 +288,6 @@ type gateway struct {
 	modelActive    atomic.Int64
 	connectionsMu  sync.Mutex
 	connections    map[net.Conn]http.ConnState
-	peers          *peernet.Manager
 	frp            http.Handler
 	frpError       error
 }
@@ -409,7 +408,7 @@ func newGateway(api, token, id string, allow []string) *gateway {
 	ownerBridge := newOwnerTunnelProxy(token, &url.URL{Scheme: "http", Host: "127.0.0.1:18101"})
 	transport := &http.Transport{Proxy: nil, MaxIdleConns: 100, MaxIdleConnsPerHost: 20, IdleConnTimeout: 60 * time.Second, ResponseHeaderTimeout: 30 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
 		DialContext: safeDialer{allow: allow, timeout: 10 * time.Second}.DialContext}
-	return &gateway{videoReceipts: videoReceiptDir(), frp: frp, frpError: frpError, ownerBridge: ownerBridge, ownerOrigin: ownerOrigin, peers: peernet.NewManager(), evalToken: os.Getenv("NEWNOA_EVALUATOR_TOKEN"), allow: append([]string(nil), allow...), api: strings.TrimRight(api, "/"), token: token, id: id, client: &http.Client{Timeout: 8 * time.Second, Transport: instrumentClient(http.DefaultTransport, true), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, owner: &http.Client{Transport: instrumentClient(withImageResponseTimeout(&http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+	return &gateway{videoReceipts: videoReceiptDir(), frp: frp, frpError: frpError, ownerBridge: ownerBridge, ownerOrigin: ownerOrigin, evalToken: os.Getenv("NEWNOA_EVALUATOR_TOKEN"), allow: append([]string(nil), allow...), api: strings.TrimRight(api, "/"), token: token, id: id, client: &http.Client{Timeout: 8 * time.Second, Transport: instrumentClient(http.DefaultTransport, true), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, owner: &http.Client{Transport: instrumentClient(withImageResponseTimeout(&http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
@@ -1329,7 +1328,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		detachPeer = detach
 		if authorized.PhonePeerTransport && route.Private {
 			route.DirectDial = phoneLANDialer(g.allow)
-			peerConnection, err = peernet.Connect(peerCtx, route, model, secret, recordPeer, g.peers)
+			peerConnection, err = peernet.ConnectWithTailscale(peerCtx, route, model, secret, recordPeer, func(ctx context.Context) (peernet.OverlayEnrollment, error) {
+				var enrollment peernet.OverlayEnrollment
+				err := g.control(ctx, "/tailscale/enrollment", authorization, &enrollment)
+				return enrollment, err
+			})
 		} else {
 			peerConnection, err = peernet.ConnectFRP(peerCtx, route, model, secret, recordPeer)
 		}
@@ -1340,7 +1343,6 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var peerCloseOnce sync.Once
 		closePeerConnection = func() { peerCloseOnce.Do(peerConnection.Close) }
 		defer closePeerConnection()
-		g.peers.Selected(peerConnection.Path())
 	} else if authorized.Peer.Private {
 		modelFailoverConnectionFailure(w, r, authorized.ModelType, "Encrypted peer connection unavailable")
 		return
@@ -2278,7 +2280,6 @@ func main() {
 		log.Fatal(g.frpError)
 	}
 	g.build = build
-	defer g.peers.Reset()
 	shutdownTelemetry, err := initTelemetry("newnoa-gateway")
 	if err != nil {
 		log.Fatal("OpenTelemetry initialization failed")

@@ -87,18 +87,6 @@ func (n *connector) startPeer(address, advertised string) (func(), string, error
 			json.NewEncoder(w).Encode(map[string]any{"nodeId": n.nodeID, "epoch": epoch})
 			return
 		}
-		if r.URL.Path == "/peer/p2p" {
-			n.mu.Lock()
-			provider := n.overlay
-			online := !n.stopping && n.state == "online"
-			n.mu.Unlock()
-			if !online || provider == nil {
-				http.Error(w, "coordination unavailable", 503)
-				return
-			}
-			provider.Handler().ServeHTTP(w, r)
-			return
-		}
 		n.ServeHTTP(w, r)
 	})
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Minute, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
@@ -117,11 +105,11 @@ func (n *connector) startPeer(address, advertised string) (func(), string, error
 	return stop, pin, nil
 }
 
-func (n *connector) publishPeer(epoch int64, state peerNetworkState, overlay bool) error {
+func (n *connector) publishPeer(epoch int64, state peerNetworkState, _ bool) error {
 	return n.call(n.ctx, "/connector/"+n.nodeID+"/peer", map[string]any{
 		"epoch": epoch, "url": state.url, "certificateSha256": n.peerPin,
 		"certificateDer": n.peerCertificateDER,
-		"tunnelSecret":   n.tunnelSecret, "overlay": overlay, "cellular": state.cellular,
+		"tunnelSecret":   n.tunnelSecret, "cellular": state.cellular,
 	}, nil)
 }
 

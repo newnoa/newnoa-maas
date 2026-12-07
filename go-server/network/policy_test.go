@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestExplicitPoliciesNeverProbeLANOrFallBackToIt(t *testing.T) {
+func TestFRPOnlyPolicyNeverProbesLAN(t *testing.T) {
 	calls := 0
 	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -21,10 +21,6 @@ func TestExplicitPoliciesNeverProbeLANOrFallBackToIt(t *testing.T) {
 	defer peer.Close()
 	pin := sha256.Sum256(peer.Certificate().Raw)
 	route := Route{URL: peer.URL, Pin: hex.EncodeToString(pin[:]), NodeID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", Epoch: 1}
-	if c, err := ConnectEasyTier(context.Background(), route, route.NodeID, "nn_fixture", nil); err == nil {
-		c.Close()
-		t.Fatal("EasyTier used LAN")
-	}
 	if c, err := ConnectFRP(context.Background(), route, route.NodeID, "nn_fixture", nil); err == nil {
 		c.Close()
 		t.Fatal("FRP used LAN")
@@ -39,7 +35,7 @@ func TestFRPPolicyStartsWithFRPAndRecordsSkippedProbes(t *testing.T) {
 	reject := errors.New("stop before launching visitor")
 	route := Route{
 		URL: "https://192.168.1.2:8443", Pin: hex.EncodeToString(make([]byte, sha256.Size)),
-		NodeID: node, Epoch: 1, Overlay: true, Tunnel: &Tunnel{},
+		NodeID: node, Epoch: 1, Tunnel: &Tunnel{},
 		DirectDial: func(context.Context, string, string) (net.Conn, error) {
 			t.Error("FRP-only policy tried a LAN connection")
 			return nil, reject
@@ -48,7 +44,7 @@ func TestFRPPolicyStartsWithFRPAndRecordsSkippedProbes(t *testing.T) {
 	count := 0
 	_, err := ConnectFRP(context.Background(), route, node, "fixture", func(evidence *Fallback) error {
 		count++
-		for i, path := range []string{"direct", "easytier"} {
+		for i, path := range []string{"direct", "tailscale"} {
 			if len(evidence.Events) != 2 || evidence.Events[i].Stage != path || evidence.Events[i].Code != "policy_skipped" {
 				t.Fatalf("unexpected FRP attempt evidence: %+v", evidence.Events)
 			}
@@ -73,7 +69,7 @@ func TestAutomaticPolicyUsesVerifiedLANWithoutOverlayOrFRP(t *testing.T) {
 	defer peer.Close()
 	pin := sha256.Sum256(peer.Certificate().Raw)
 	route := Route{URL: peer.URL, Pin: hex.EncodeToString(pin[:]), NodeID: node, Epoch: 1}
-	connection, err := Connect(context.Background(), route, node, "fixture", nil, nil)
+	connection, err := Connect(context.Background(), route, node, "fixture", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +78,7 @@ func TestAutomaticPolicyUsesVerifiedLANWithoutOverlayOrFRP(t *testing.T) {
 		t.Fatalf("path=%s probes=%d", connection.Path(), probes.Load())
 	}
 	route.Epoch++
-	if wrong, err := Connect(context.Background(), route, node, "fixture", nil, nil); err == nil {
+	if wrong, err := Connect(context.Background(), route, node, "fixture", nil); err == nil {
 		wrong.Close()
 		t.Fatal("direct selection accepted stale epoch")
 	}

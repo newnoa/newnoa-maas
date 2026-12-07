@@ -235,7 +235,7 @@ func connectTailscale(ctx context.Context, route Route, enrollment OverlayEnroll
 	if err != nil {
 		return nil, err
 	}
-	setup, cancelSetup := context.WithTimeout(ctx, 5*time.Second)
+	setup, cancelSetup := context.WithTimeout(ctx, 16*time.Second)
 	defer cancelSetup()
 	node, err := startTailscaleNode(setup, enrollment, "newnoa-model-gateway")
 	if err != nil {
@@ -264,7 +264,7 @@ func connectTailscale(ctx context.Context, route Route, enrollment OverlayEnroll
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	if err := probePeer(setup, client, overlayRoute); err != nil {
+	if err := probeTailscaleReady(setup, client, overlayRoute); err != nil {
 		cleanup()
 		return nil, errors.New("Tailscale model readiness probe failed")
 	}
@@ -278,6 +278,23 @@ func connectTailscale(ctx context.Context, route Route, enrollment OverlayEnroll
 		}
 	}
 	return &peerConnection{client: client, url: overlayRoute.URL, path: path, close: cleanup}, nil
+}
+
+// A new node can see its peer before the peer path is ready to carry TCP.
+func probeTailscaleReady(ctx context.Context, client *http.Client, route peerRoute) error {
+	for {
+		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := probePeer(attempt, client, route)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
 }
 
 // WakeOverlay notifies an authorized host to fetch its pending remote operation from the API.

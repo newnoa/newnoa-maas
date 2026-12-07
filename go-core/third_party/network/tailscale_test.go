@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -123,5 +125,48 @@ func TestCellularRouteSkipsLANAndAttemptsOverlayBeforeFRP(t *testing.T) {
 		})
 	if !errors.Is(err, stop) {
 		t.Fatal(err)
+	}
+}
+
+type readinessRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f readinessRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestTailscaleReadinessRetriesOnlyTimeouts(t *testing.T) {
+	const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	route := Route{NodeID: id, Epoch: 1, URL: "https://100.64.0.1:18443"}
+	for _, tc := range []struct {
+		name      string
+		err       error
+		epoch     string
+		wantCalls int
+		wantErr   bool
+	}{
+		{"cold dial times out", context.DeadlineExceeded, "1", 2, false},
+		{"certificate pin fails", errors.New("peer certificate changed"), "1", 1, true},
+		{"epoch mismatch", nil, "2", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: readinessRoundTripper(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Method != http.MethodGet || req.URL.Path != "/peer/ready" {
+					t.Fatalf("unexpected readiness request: %s %s", req.Method, req.URL)
+				}
+				if calls == 1 && tc.err != nil {
+					return nil, tc.err
+				}
+				body := `{"nodeId":"` + id + `","epoch":` + tc.epoch + `}`
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err := probeTailscaleReady(ctx, client, route)
+			if calls != tc.wantCalls || (err != nil) != tc.wantErr {
+				t.Fatalf("probes=%d, err=%v", calls, err)
+			}
+		})
 	}
 }

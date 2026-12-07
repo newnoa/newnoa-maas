@@ -16,7 +16,11 @@ import (
 	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 )
 
-const remoteWakePath = "/peer/agent/wake"
+const (
+	remoteWakePath           = "/peer/agent/wake"
+	remoteWakeTimeout        = 18 * time.Second
+	remoteWakeOverlayTimeout = 12 * time.Second
+)
 
 type remoteWakeBinding struct {
 	account, host, epoch, operation string
@@ -149,7 +153,7 @@ func localRemotePeerURL(value string) bool {
 	return false
 }
 
-func (c *core) wakeRemotePeer(ctx context.Context, session, host, operation, epoch string) string {
+func (c *core) wakeRemotePeer(ctx context.Context, session, host, operation, epoch string, wakeOverlay func(context.Context, peernet.OverlayEnrollment, string, string, string, string) error) string {
 	path := "/me/remote-hosts/" + host + "/peer/target/" + operation
 	requestTarget := func(overlay bool) (remotePeerTarget, bool) {
 		var target remotePeerTarget
@@ -172,9 +176,9 @@ func (c *core) wakeRemotePeer(ctx context.Context, session, host, operation, epo
 	if !ok || target.Endpoint == "" || target.AuthKey == "" {
 		return "api"
 	}
-	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+	attempt, cancel := context.WithTimeout(ctx, remoteWakeOverlayTimeout)
 	defer cancel()
-	if peernet.WakeOverlay(attempt, target.overlayEnrollment, target.Endpoint, target.Pin, operation, target.Proof) == nil {
+	if wakeOverlay(attempt, target.overlayEnrollment, target.Endpoint, target.Pin, operation, target.Proof) == nil {
 		return "tailscale"
 	}
 	return "api"

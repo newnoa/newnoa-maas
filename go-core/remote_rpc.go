@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	peernet "github.com/newnoa/newnoa-maas/go-server/network"
 )
 
 type remoteHTTPError struct{ Status int }
@@ -200,9 +202,9 @@ func (c *core) remoteRPCOrigin(method string, raw json.RawMessage, origin string
 			!nodePattern.MatchString(p.OperationID) || p.Session == "" || c.historySessionRevoked(p.Session) {
 			return nil, errors.New("Invalid remote wake scope")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), remoteWakeTimeout)
 		defer cancel()
-		return map[string]string{"path": c.wakeRemotePeer(ctx, p.Session, p.HostID, p.OperationID, p.HostEpoch)}, nil
+		return map[string]string{"path": c.wakeRemotePeer(ctx, p.Session, p.HostID, p.OperationID, p.HostEpoch, peernet.WakeOverlay)}, nil
 	}
 	owner, err := c.remoteAccount(p.Session)
 	if err != nil {
